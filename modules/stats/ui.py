@@ -1,7 +1,8 @@
-# tcm-modular-beta/modules/stats/ui.py (UPDATED)
+# tcm-modular-beta/modules/stats/ui.py (FIXED - skips empty profiles)
 """Stats UI - posting pattern analysis panel."""
 
 from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QComboBox  # Add this to the imports
 from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
@@ -50,13 +51,22 @@ class StatsWidget(QWidget):
         self.refresh_btn.clicked.connect(self._on_refresh)
         controls.addWidget(self.refresh_btn)
         
-        # Add a label to show current blog
-        self.current_blog_label = QLabel("")
-        self.current_blog_label.setStyleSheet("color: #a6adc8; font-size: 11px;")
-        controls.addWidget(self.current_blog_label)
-        
         controls.addStretch()
         layout.addLayout(controls)
+        
+        # ── Blog selector dropdown ──────────────────────────────
+        blog_group = QGroupBox("Select Blog to Analyze")
+        blog_layout = QHBoxLayout(blog_group)
+        
+        self.blog_combo = QComboBox()
+        self.blog_combo.setMinimumWidth(200)
+        blog_layout.addWidget(self.blog_combo)
+        
+        self.refresh_blogs_btn = QPushButton("🔄 Refresh")
+        self.refresh_blogs_btn.clicked.connect(self._refresh_blog_list)
+        blog_layout.addWidget(self.refresh_blogs_btn)
+        
+        layout.addWidget(blog_group)
         
         # ── Summary Cards ───────────────────────────────────────
         cards = QHBoxLayout()
@@ -111,6 +121,9 @@ class StatsWidget(QWidget):
         table_layout.addWidget(self.table)
         
         layout.addWidget(table_group, stretch=1)
+        
+        # Initial load
+        self._refresh_blog_list()
     
     def _make_card(self, title: str, value: str) -> QGroupBox:
         """Create a summary card widget."""
@@ -135,53 +148,44 @@ class StatsWidget(QWidget):
         card._value_label = label
         return card
     
-    def _get_active_blog(self) -> str:
-        """Get the currently selected blog from the Archiver tab."""
-        # Try to get from the Archiver tab's settings panel
-        main_window = self.window()
-        if hasattr(main_window, 'tabs'):
-            # Find the Archiver tab
-            for i in range(main_window.tabs.count()):
-                tab = main_window.tabs.widget(i)
-                tab_text = main_window.tabs.tabText(i)
-                if "archiver" in tab_text.lower():
-                    # Check if the tab has a settings_panel with get_settings
-                    if hasattr(tab, 'settings_panel'):
-                        settings = tab.settings_panel.get_settings()
-                        blog = settings.get("blog", "")
-                        if blog:
-                            self.current_blog_label.setText(f"Blog: {blog}")
-                            return blog
-                    # Alternative: check for blog_input directly
-                    elif hasattr(tab, 'settings_panel') and hasattr(tab.settings_panel, 'blog_input'):
-                        blog = tab.settings_panel.blog_input.text().strip()
-                        if blog:
-                            self.current_blog_label.setText(f"Blog: {blog}")
-                            return blog
+    def _refresh_blog_list(self):
+        """Refresh the blog dropdown from config."""
+        self.blog_combo.clear()
         
-        # Fallback to config
-        profiles = self.cfg.profiles
-        idx = self.cfg.active_profile_index
-        if 0 <= idx < len(profiles):
-            blog = profiles[idx].get("name", "")
-            if blog:
-                self.current_blog_label.setText(f"Blog: {blog}")
-                return blog
+        for profile in self.cfg.profiles:
+            blog_name = profile.get("name", "").strip()
+            if blog_name:  # Only add if name is not empty
+                self.blog_combo.addItem(blog_name)
         
-        self.current_blog_label.setText("No blog selected")
+        if self.blog_combo.count() == 0:
+            self.blog_combo.addItem("No blogs found - add one in Archiver tab")
+            self.blog_combo.setEnabled(False)
+            self.refresh_btn.setEnabled(False)
+        else:
+            self.blog_combo.setEnabled(True)
+            self.refresh_btn.setEnabled(True)
+    
+    def _get_selected_blog(self) -> str:
+        """Get the currently selected blog from dropdown."""
+        if self.blog_combo.count() > 0 and self.blog_combo.isEnabled():
+            return self.blog_combo.currentText()
         return ""
     
     def _on_refresh(self):
         """Fetch and display posting pattern data."""
-        blog = self._get_active_blog()
+        blog = self._get_selected_blog()
+        
         if not blog:
             from PySide6.QtWidgets import QMessageBox
             QMessageBox.warning(
                 self, 
                 "No Blog Selected", 
-                "Please select a blog profile in the Archiver tab first.\n\n"
-                "Go to the 📥 Archiver tab, select a blog from the dropdown, "
-                "then come back here and click Analyze."
+                "No blog profiles found.\n\n"
+                "Please go to the 📥 Archiver tab and:\n"
+                "1. Add a blog profile (click '+' button)\n"
+                "2. Enter a blog name (e.g., luxdollhouse)\n"
+                "3. Select the profile from dropdown\n"
+                "4. Then come back here and click Refresh Blogs"
             )
             return
         
@@ -309,6 +313,6 @@ class StatsWidget(QWidget):
         self.cycle_card._value_label.setStyleSheet("font-size: 12px; color: #f38ba8;")
     
     def showEvent(self, event):
-        """Update the blog label when tab becomes visible."""
+        """Refresh blog list when tab becomes visible."""
         super().showEvent(event)
-        self._get_active_blog()  # This updates the label
+        self._refresh_blog_list()
