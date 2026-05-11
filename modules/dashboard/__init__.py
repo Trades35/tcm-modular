@@ -1,4 +1,3 @@
-# tcm-modular-beta/modules/dashboard/__init__.py
 """
 Module 0: Dashboard - Central overview and quick actions.
 """
@@ -13,5 +12,5 @@ def init():
         name="dashboard",
         widget_class=DashboardWidget,
         tab_label="🏠 Dashboard",
-        position=0,  # First tab!
+        position=0,
     )
