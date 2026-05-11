@@ -1,0 +1,131 @@
+name: Build TCM Modular
+
+on:
+  push:
+    branches: [beta, alpha, main]
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pyinstaller
+      - name: Build
+        run: |
+          pyinstaller \
+            --onefile \
+            --windowed \
+            --name TCM-Modular \
+            --add-data "modules:modules" \
+            --add-data "core:core" \
+            --hidden-import core \
+            --hidden-import core.app \
+            --hidden-import core.config \
+            --hidden-import core.database \
+            --hidden-import core.events \
+            --hidden-import core.theme \
+            --hidden-import modules \
+            --hidden-import modules.settings \
+            --hidden-import modules.settings.service \
+            --hidden-import modules.settings.ui \
+            --hidden-import modules.archiver \
+            --hidden-import modules.archiver.service \
+            --hidden-import modules.archiver.worker \
+            --hidden-import modules.archiver.ui \
+            --hidden-import modules.publisher \
+            --hidden-import modules.publisher.service \
+            --hidden-import modules.publisher.worker \
+            --hidden-import modules.publisher.ui \
+            --hidden-import modules.scraper \
+            --hidden-import modules.scraper.service \
+            --hidden-import modules.scraper.worker \
+            --hidden-import modules.scraper.ui \
+            --hidden-import modules.stats \
+            --hidden-import modules.stats.service \
+            --hidden-import modules.stats.worker \
+            --hidden-import modules.stats.ui \
+            --hidden-import modules.dashboard \
+            --hidden-import modules.dashboard.service \
+            --hidden-import modules.dashboard.ui \
+            --hidden-import pytumblr \
+            --hidden-import google.generativeai \
+            --hidden-import PIL \
+            --hidden-import PIL.Image \
+            --hidden-import requests \
+            --hidden-import pytz \
+            --hidden-import icrawler \
+            main.py
+      - name: Upload artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: TCM-Modular-Linux
+          path: dist/TCM-Modular
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pyinstaller
+      - name: Build
+        run: |
+          pyinstaller `
+            --onefile `
+            --windowed `
+            --name TCM-Modular `
+            --add-data "modules;modules" `
+            --add-data "core;core" `
+            --hidden-import core `
+            --hidden-import core.app `
+            --hidden-import core.config `
+            --hidden-import core.database `
+            --hidden-import core.events `
+            --hidden-import core.theme `
+            --hidden-import modules `
+            --hidden-import modules.settings `
+            --hidden-import modules.settings.service `
+            --hidden-import modules.settings.ui `
+            --hidden-import modules.archiver `
+            --hidden-import modules.archiver.service `
+            --hidden-import modules.archiver.worker `
+            --hidden-import modules.archiver.ui `
+            --hidden-import modules.publisher `
+            --hidden-import modules.publisher.service `
+            --hidden-import modules.publisher.worker `
+            --hidden-import modules.publisher.ui `
+            --hidden-import modules.scraper `
+            --hidden-import modules.scraper.service `
+            --hidden-import modules.scraper.worker `
+            --hidden-import modules.scraper.ui `
+            --hidden-import modules.stats `
+            --hidden-import modules.stats.service `
+            --hidden-import modules.stats.worker `
+            --hidden-import modules.stats.ui `
+            --hidden-import modules.dashboard `
+            --hidden-import modules.dashboard.service `
+            --hidden-import modules.dashboard.ui `
+            --hidden-import pytumblr `
+            --hidden-import google.generativeai `
+            --hidden-import PIL `
+            --hidden-import PIL.Image `
+            --hidden-import requests `
+            --hidden-import pytz `
+            --hidden-import icrawler `
+            main.py
+      - name: Upload artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: TCM-Modular-Windows
+          path: dist/TCM-Modular.exe
