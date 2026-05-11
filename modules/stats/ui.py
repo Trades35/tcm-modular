@@ -1,4 +1,4 @@
-# tcm-modular-beta/modules/stats/ui.py
+# tcm-modular-beta/modules/stats/ui.py (UPDATED)
 """Stats UI - posting pattern analysis panel."""
 
 from PySide6.QtCore import Qt
@@ -49,6 +49,11 @@ class StatsWidget(QWidget):
         self.refresh_btn.setObjectName("primaryButton")
         self.refresh_btn.clicked.connect(self._on_refresh)
         controls.addWidget(self.refresh_btn)
+        
+        # Add a label to show current blog
+        self.current_blog_label = QLabel("")
+        self.current_blog_label.setStyleSheet("color: #a6adc8; font-size: 11px;")
+        controls.addWidget(self.current_blog_label)
         
         controls.addStretch()
         layout.addLayout(controls)
@@ -131,11 +136,39 @@ class StatsWidget(QWidget):
         return card
     
     def _get_active_blog(self) -> str:
-        """Get the currently selected blog from config profiles."""
+        """Get the currently selected blog from the Archiver tab."""
+        # Try to get from the Archiver tab's settings panel
+        main_window = self.window()
+        if hasattr(main_window, 'tabs'):
+            # Find the Archiver tab
+            for i in range(main_window.tabs.count()):
+                tab = main_window.tabs.widget(i)
+                tab_text = main_window.tabs.tabText(i)
+                if "archiver" in tab_text.lower():
+                    # Check if the tab has a settings_panel with get_settings
+                    if hasattr(tab, 'settings_panel'):
+                        settings = tab.settings_panel.get_settings()
+                        blog = settings.get("blog", "")
+                        if blog:
+                            self.current_blog_label.setText(f"Blog: {blog}")
+                            return blog
+                    # Alternative: check for blog_input directly
+                    elif hasattr(tab, 'settings_panel') and hasattr(tab.settings_panel, 'blog_input'):
+                        blog = tab.settings_panel.blog_input.text().strip()
+                        if blog:
+                            self.current_blog_label.setText(f"Blog: {blog}")
+                            return blog
+        
+        # Fallback to config
         profiles = self.cfg.profiles
         idx = self.cfg.active_profile_index
         if 0 <= idx < len(profiles):
-            return profiles[idx].get("name", "")
+            blog = profiles[idx].get("name", "")
+            if blog:
+                self.current_blog_label.setText(f"Blog: {blog}")
+                return blog
+        
+        self.current_blog_label.setText("No blog selected")
         return ""
     
     def _on_refresh(self):
@@ -143,7 +176,13 @@ class StatsWidget(QWidget):
         blog = self._get_active_blog()
         if not blog:
             from PySide6.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "No Blog Selected", "Please select a blog profile in the Archiver tab first.")
+            QMessageBox.warning(
+                self, 
+                "No Blog Selected", 
+                "Please select a blog profile in the Archiver tab first.\n\n"
+                "Go to the 📥 Archiver tab, select a blog from the dropdown, "
+                "then come back here and click Analyze."
+            )
             return
         
         self.refresh_btn.setEnabled(False)
@@ -268,3 +307,8 @@ class StatsWidget(QWidget):
         self.cycle_card._value_label.setText(f"Error")
         self.cycle_card._value_label.setToolTip(message)
         self.cycle_card._value_label.setStyleSheet("font-size: 12px; color: #f38ba8;")
+    
+    def showEvent(self, event):
+        """Update the blog label when tab becomes visible."""
+        super().showEvent(event)
+        self._get_active_blog()  # This updates the label
