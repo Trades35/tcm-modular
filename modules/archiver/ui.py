@@ -1,0 +1,610 @@
+"""
+Archiver UI — download controls, blog profiles, statistics, and log panel.
+"""
+
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer, QThread, Signal
+from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.config import get_config
+from core.database import Database
+from core.events import emit
+from .worker import ArchiverWorker
+
+
+class ArchiverWidget(QWidget):
+    """Archiver tab for downloading Tumblr blog content."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.cfg = get_config()
+        self.worker = None
+        self._schedule_timer = None
+        self._scheduled = False
+        self._stop_after_post_id = None
+
+        # Keep app config for profiles, switch to blog config during downloads
+        self.cfg.set_app_config_dir()
+
+        self._setup_ui()
+        self._load_profiles()
+
+    def _setup_ui(self):
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+
+        # ── Left Panel: Controls ─────────────────────────────────
+        left = QWidget()
+        left.setMaximumWidth(340)
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(8)
+
+        # Blog profile
+        profile_group = QGroupBox("Blog Profile")
+        profile_layout = QFormLayout(profile_group)
+
+        self.profile_combo = QComboBox()
+        self.profile_combo.setMinimumWidth(180)
+        self.profile_combo.currentTextChanged.connect(self._on_profile_changed)
+        profile_layout.addRow("Blog:", self.profile_combo)
+
+        profile_btns = QHBoxLayout()
+        add_btn = QPushButton("+ Add")
+        add_btn.clicked.connect(self._add_profile)
+        profile_btns.addWidget(add_btn)
+        remove_btn = QPushButton("- Remove")
+        remove_btn.clicked.connect(self._remove_profile)
+        profile_btns.addWidget(remove_btn)
+        profile_layout.addRow("", profile_btns)
+
+        left_layout.addWidget(profile_group)
+
+        # Output directory
+        output_group = QGroupBox("Output Directory")
+        output_layout = QVBoxLayout(output_group)
+        output_row = QHBoxLayout()
+        self.output_label = QLabel("Not set")
+        self.output_label.setWordWrap(True)
+        self.output_label.setStyleSheet("color: #a6adc8; font-size: 11px;")
+        output_row.addWidget(self.output_label, stretch=1)
+        browse_btn = QPushButton("...")
+        browse_btn.setFixedWidth(40)
+        browse_btn.clicked.connect(self._browse_output)
+        output_row.addWidget(browse_btn)
+        output_layout.addLayout(output_row)
+        left_layout.addWidget(output_group)
+
+        # Download settings
+        dl_group = QGroupBox("Download Settings")
+        dl_layout = QFormLayout(dl_group)
+
+        self.limit_spin = QSpinBox()
+        self.limit_spin.setRange(1, 999999)
+        self.limit_spin.setValue(self.cfg.archiver_settings.get("default_limit", 1000))
+        self.limit_spin.setSingleStep(100)
+        dl_layout.addRow("Post limit:", self.limit_spin)
+
+        self.batch_spin = QSpinBox()
+        self.batch_spin.setRange(1, 20)
+        self.batch_spin.setValue(self.cfg.archiver_settings.get("default_batch_size", 20))
+        dl_layout.addRow("Batch size:", self.batch_spin)
+
+        self.parallel_spin = QSpinBox()
+        self.parallel_spin.setRange(1, 8)
+        self.parallel_spin.setValue(self.cfg.archiver_settings.get("parallel_downloads", 4))
+        dl_layout.addRow("Parallel:", self.parallel_spin)
+
+        self.type_combo = QComboBox()
+        self.type_combo.addItem("All types", "all")
+        self.type_combo.addItem("Photos only", "photo")
+        self.type_combo.addItem("Videos only", "video")
+        content_type = self.cfg.archiver_settings.get("content_type", "all")
+        for i in range(self.type_combo.count()):
+            if self.type_combo.itemData(i) == content_type:
+                self.type_combo.setCurrentIndex(i)
+                break
+        dl_layout.addRow("Content:", self.type_combo)
+
+        left_layout.addWidget(dl_group)
+
+        # Schedule
+        sched_group = QGroupBox("Schedule")
+        sched_layout = QVBoxLayout(sched_group)
+        self.schedule_cb = QCheckBox("Enable scheduled runs")
+        self.schedule_cb.toggled.connect(self._on_schedule_toggled)
+        sched_layout.addWidget(self.schedule_cb)
+        interval_row = QHBoxLayout()
+        interval_row.addWidget(QLabel("Interval (min):"))
+        self.interval_spin = QSpinBox()
+        self.interval_spin.setRange(5, 1440)
+        self.interval_spin.setValue(60)
+        self.interval_spin.setEnabled(False)
+        self.schedule_cb.toggled.connect(self.interval_spin.setEnabled)
+        interval_row.addWidget(self.interval_spin)
+        sched_layout.addLayout(interval_row)
+        left_layout.addWidget(sched_group)
+
+        # Action buttons
+        actions_group = QGroupBox("Actions")
+        actions_layout = QVBoxLayout(actions_group)
+
+        self.start_btn = QPushButton("▶  Start Download")
+        self.start_btn.setObjectName("primaryButton")
+        self.start_btn.clicked.connect(self._on_start)
+        actions_layout.addWidget(self.start_btn)
+
+        self.stop_btn = QPushButton("⏹  Stop")
+        self.stop_btn.setObjectName("dangerButton")
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self._on_stop)
+        actions_layout.addWidget(self.stop_btn)
+
+        self.single_post_btn = QPushButton("📌  Download Post(s) by ID...")
+        self.single_post_btn.clicked.connect(self._on_single_post)
+        actions_layout.addWidget(self.single_post_btn)
+
+        left_layout.addWidget(actions_group)
+
+        # Tools
+        tools_group = QGroupBox("Tools")
+        tools_layout = QVBoxLayout(tools_group)
+
+        self.status_btn = QPushButton("📊  View Database Status")
+        self.status_btn.clicked.connect(self._on_status)
+        tools_layout.addWidget(self.status_btn)
+
+        self.rebuild_btn = QPushButton("🔨  Rebuild Database")
+        self.rebuild_btn.clicked.connect(self._on_rebuild)
+        tools_layout.addWidget(self.rebuild_btn)
+
+        left_layout.addWidget(tools_group)
+        left_layout.addStretch()
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(left)
+        scroll.setStyleSheet("QScrollArea { border: none; }")
+        layout.addWidget(scroll, stretch=0)
+
+        # ── Right Panel: Stats + Log ─────────────────────────────
+        right_panel = QVBoxLayout()
+        right_panel.setSpacing(8)
+
+        # Stats
+        stats_group = QGroupBox("Statistics")
+        stats_layout = QFormLayout(stats_group)
+
+        self.post_progress_bar = QProgressBar()
+        self.post_progress_bar.setFormat("Ready")
+        stats_layout.addRow(self.post_progress_bar)
+
+        self.stat_labels = {}
+        for key, display in [
+            ("posts_processed", "Posts processed:"),
+            ("text_saved", "Text files saved:"),
+            ("images_downloaded", "Images downloaded:"),
+            ("images_skipped", "Images skipped:"),
+            ("videos_downloaded", "Videos downloaded:"),
+            ("errors", "Errors:"),
+        ]:
+            label = QLabel("0")
+            label.setStyleSheet("font-weight: bold;")
+            stats_layout.addRow(QLabel(display), label)
+            self.stat_labels[key] = label
+
+        right_panel.addWidget(stats_group)
+
+        # Log
+        log_group = QGroupBox("Log")
+        log_layout = QVBoxLayout(log_group)
+
+        self.log_edit = QPlainTextEdit()
+        self.log_edit.setReadOnly(True)
+        self.log_edit.setMaximumBlockCount(5000)
+        log_layout.addWidget(self.log_edit)
+
+        right_panel.addWidget(log_group, stretch=1)
+
+        layout.addLayout(right_panel, stretch=1)
+
+    # ═══════════════════════════════════════════════════════════════
+    # LOG HELPERS
+    # ═══════════════════════════════════════════════════════════════
+
+    def _append_log(self, level: str, message: str):
+        colors = {
+            "INFO": QColor("#a6e3a1"),
+            "WARNING": QColor("#f9e2af"),
+            "ERROR": QColor("#f38ba8"),
+        }
+        color = colors.get(level, QColor("#cdd6f4"))
+        fmt = QTextCharFormat()
+        fmt.setForeground(color)
+        cursor = self.log_edit.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        cursor.insertText(f"[{level:7s}] {message}\n", fmt)
+        self.log_edit.ensureCursorVisible()
+
+    # ═══════════════════════════════════════════════════════════════
+    # PROFILE MANAGEMENT
+    # ═══════════════════════════════════════════════════════════════
+
+    def _load_profiles(self):
+        self.profile_combo.blockSignals(True)
+        self.profile_combo.clear()
+        for p in self.cfg.profiles:
+            self.profile_combo.addItem(p.get("name", ""))
+        self.profile_combo.blockSignals(False)
+        if self.profile_combo.count() == 0:
+            self.output_label.setText("No profiles — add one below")
+        else:
+            self._update_output_label()
+
+    def _on_profile_changed(self, name: str):
+        profile = self.cfg.get_profile(name)
+        if profile:
+            self.output_label.setText(profile.get("output_dir", "Not set"))
+        else:
+            self.output_label.setText("Not set")
+
+    def _update_output_label(self):
+        name = self.profile_combo.currentText()
+        profile = self.cfg.get_profile(name)
+        if profile:
+            self.output_label.setText(profile.get("output_dir", "Not set"))
+
+    def _add_profile(self):
+        from PySide6.QtWidgets import QInputDialog
+        name, ok = QInputDialog.getText(self, "Add Profile", "Blog name:")
+        if not ok or not name.strip():
+            return
+        name = name.strip()
+
+        directory = QFileDialog.getExistingDirectory(self, "Select Output Directory", ".")
+        if not directory:
+            return
+
+        self.cfg.add_profile(name, directory)
+        self._load_profiles()
+        self.profile_combo.setCurrentText(name)
+
+    def _remove_profile(self):
+        name = self.profile_combo.currentText()
+        if not name:
+            return
+        reply = QMessageBox.question(
+            self, "Remove Profile",
+            f"Remove profile '{name}'? (Files are not deleted)",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if reply == QMessageBox.Yes:
+            self.cfg.remove_profile(name)
+            self._load_profiles()
+
+    def _browse_output(self):
+        directory = QFileDialog.getExistingDirectory(self, "Select Output Directory", ".")
+        if directory:
+            name = self.profile_combo.currentText()
+            if name:
+                profile = self.cfg.get_profile(name)
+                if profile:
+                    profile["output_dir"] = str(Path(directory).resolve())
+                    self.cfg.profiles = self.cfg.profiles
+                    self.cfg.save()
+                    self.output_label.setText(directory)
+
+    def _get_output_dir(self) -> str:
+        name = self.profile_combo.currentText()
+        profile = self.cfg.get_profile(name)
+        if profile:
+            return profile.get("output_dir", "")
+        return ""
+
+    # ═══════════════════════════════════════════════════════════════
+    # ACTIONS
+    # ═══════════════════════════════════════════════════════════════
+
+    def _on_start(self):
+        blog = self.profile_combo.currentText()
+        output_dir = self._get_output_dir()
+
+        if not blog:
+            QMessageBox.warning(self, "Missing Blog", "Add a blog profile first.")
+            return
+        if not output_dir:
+            QMessageBox.warning(self, "Missing Output", "Select an output directory.")
+            return
+
+        # Save archiver settings
+        archiver_settings = {
+            "default_limit": self.limit_spin.value(),
+            "default_batch_size": self.batch_spin.value(),
+            "parallel_downloads": self.parallel_spin.value(),
+            "content_type": self.type_combo.currentData(),
+        }
+        self.cfg.archiver_settings = archiver_settings
+        self.cfg.save()
+
+        self._set_running(True)
+        self.log_edit.clear()
+        self._reset_stats()
+
+        self.worker = ArchiverWorker(
+            blog_name=blog,
+            output_dir=output_dir,
+            limit=self.limit_spin.value(),
+            content_type=self.type_combo.currentData(),
+            batch_size=self.batch_spin.value(),
+            parallel_count=self.parallel_spin.value(),
+        )
+        self.worker.log_message.connect(self._append_log)
+        self.worker.stats_updated.connect(self._update_stats)
+        self.worker.progress_range.connect(self._on_fetch_progress)
+        self.worker.post_progress.connect(self._on_post_progress)
+        self.worker.download_complete.connect(self._on_download_done)
+        self.worker.error_occurred.connect(self._on_error)
+        self.worker.start()
+
+    def _on_stop(self):
+        if self.worker and self.worker.isRunning():
+            self.worker.stop()
+            self._append_log("INFO", "Stopping after current post...")
+
+    def _on_single_post(self):
+        from PySide6.QtWidgets import QInputDialog
+        post_id, ok = QInputDialog.getText(
+            self, "Download Post(s)", "Enter post ID(s), comma-separated:"
+        )
+        if not ok or not post_id.strip():
+            return
+
+        blog = self.profile_combo.currentText()
+        output_dir = self._get_output_dir()
+        if not blog or not output_dir:
+            QMessageBox.warning(self, "Missing Info", "Set up a blog profile first.")
+            return
+
+        ids = [pid.strip() for pid in post_id.replace(",", " ").split() if pid.strip()]
+        if not ids:
+            return
+
+        self._set_running(True)
+        self.log_edit.clear()
+        self._reset_stats()
+
+        from .service import ArchiverService
+
+        class SinglePostWorker(QThread):
+            log_message = Signal(str, str)
+            stats_updated = Signal(dict)
+            all_complete = Signal()
+            error_occurred = Signal(str)
+
+            def __init__(self, blog_name, output_dir, post_ids):
+                super().__init__()
+                self.blog_name = blog_name
+                self.output_dir = output_dir
+                self.post_ids = post_ids
+                self._stop = False
+
+            def run(self):
+                try:
+                    service = ArchiverService(blog_name=self.blog_name, output_dir=self.output_dir)
+                    service.reset_counters()
+                    for pid in self.post_ids:
+                        if self._stop:
+                            break
+                        self.log_message.emit("INFO", f"Processing post: {pid}")
+                        service.process_specific_post(pid)
+                        self.stats_updated.emit(service.get_stats())
+                    service.close()
+                    self.all_complete.emit()
+                except Exception as e:
+                    self.error_occurred.emit(str(e))
+
+            def stop(self):
+                self._stop = True
+
+        self.worker = SinglePostWorker(blog, output_dir, ids)
+        self.worker.log_message.connect(self._append_log)
+        self.worker.stats_updated.connect(self._update_stats)
+        self.worker.all_complete.connect(self._on_download_done)
+        self.worker.error_occurred.connect(self._on_error)
+        self.worker.start()
+
+    def _on_status(self):
+        name = self.profile_combo.currentText()
+        output_dir = self._get_output_dir()
+        if not output_dir:
+            QMessageBox.warning(self, "No Profile", "Select a blog profile first.")
+            return
+
+        db_path = Path(output_dir) / "downloads.db"
+        if not db_path.exists():
+            QMessageBox.information(self, "No Data", "No database found. Run a download first.")
+            return
+
+        db = Database(db_path)
+        status = db.get_status()
+        db.close()
+
+        total_bytes = status.get("img_bytes", 0) + status.get("vid_bytes", 0)
+        lines = [
+            "📊 DATABASE STATUS",
+            "=" * 40,
+            f"Images: {status.get('total_images', 0)} (from {status.get('img_posts', 0)} posts)",
+            f"Videos: {status.get('total_videos', 0)} (from {status.get('vid_posts', 0)} posts)",
+            f"Posts processed: {status.get('total_processed', 0)}",
+            f"Image size: {status.get('img_bytes', 0)/1024/1024:.1f} MB",
+            f"Video size: {status.get('vid_bytes', 0)/1024/1024:.1f} MB",
+            f"Total size: {total_bytes/1024/1024:.1f} MB",
+            f"Failed: {status.get('failed_count', 0)}",
+        ]
+        QMessageBox.information(self, f"Status — {name}", "\n".join(lines))
+
+    def _on_rebuild(self):
+        name = self.profile_combo.currentText()
+        output_dir = self._get_output_dir()
+        if not name or not output_dir:
+            QMessageBox.warning(self, "Missing Info", "Set up a blog profile first.")
+            return
+
+        reply = QMessageBox.question(
+            self, "Rebuild Database",
+            "This will recreate the database from files on disk.\nContinue?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        self._set_running(True)
+        self.log_edit.clear()
+        self._append_log("INFO", "Rebuilding database...")
+        self.post_progress_bar.setFormat("Rebuilding...")
+
+        from .service import ArchiverService
+
+        class RebuildWorker(QThread):
+            log_message = Signal(str, str)
+            progress_update = Signal(int, int)
+            rebuild_complete = Signal()
+            error_occurred = Signal(str)
+
+            def __init__(self, blog_name, output_dir):
+                super().__init__()
+                self.blog_name = blog_name
+                self.output_dir = output_dir
+                self._stop = False
+
+            def run(self):
+                try:
+                    service = ArchiverService(blog_name=self.blog_name, output_dir=self.output_dir)
+                    service.rebuild_database(
+                        progress_callback=lambda cur, tot: self.progress_update.emit(cur, tot),
+                        stop_flag=lambda: self._stop,
+                    )
+                    service.close()
+                    self.rebuild_complete.emit()
+                except Exception as e:
+                    self.error_occurred.emit(str(e))
+
+            def stop(self):
+                self._stop = True
+
+        self.worker = RebuildWorker(name, output_dir)
+        self.worker.log_message.connect(self._append_log)
+        self.worker.progress_update.connect(lambda cur, tot: self.post_progress_bar.setValue(cur))
+        self.worker.rebuild_complete.connect(self._on_rebuild_done)
+        self.worker.error_occurred.connect(self._on_error)
+        self.worker.start()
+
+    def _on_rebuild_done(self):
+        self._set_running(False)
+        self._append_log("INFO", "Database rebuild complete.")
+        self.post_progress_bar.setFormat("Ready")
+
+    # ═══════════════════════════════════════════════════════════════
+    # STATS & PROGRESS
+    # ═══════════════════════════════════════════════════════════════
+
+    def _reset_stats(self):
+        self.post_progress_bar.setMaximum(1)
+        self.post_progress_bar.setValue(0)
+        self.post_progress_bar.setFormat("Starting...")
+        for label in self.stat_labels.values():
+            label.setText("0")
+
+    def _update_stats(self, stats: dict):
+        for key, label in self.stat_labels.items():
+            label.setText(str(stats.get(key, 0)))
+
+    def _on_fetch_progress(self, current: int, total: int):
+        self.post_progress_bar.setMaximum(max(total, 1))
+        self.post_progress_bar.setValue(current)
+        self.post_progress_bar.setFormat(f"Fetching: {current}/{total} posts (%p%)")
+
+    def _on_post_progress(self, current: int, total: int):
+        self.post_progress_bar.setMaximum(max(total, 1))
+        self.post_progress_bar.setValue(current)
+        self.post_progress_bar.setFormat(f"Post {current}/{total} (%p%)")
+
+    def _on_download_done(self):
+        self._set_running(False)
+        self.post_progress_bar.setFormat("Complete")
+        self._append_log("INFO", "✅ Download finished.")
+        emit("archiver.download_complete", {"blog": self.profile_combo.currentText()})
+
+    def _on_error(self, message: str):
+        self._set_running(False)
+        self._append_log("ERROR", message)
+        QMessageBox.critical(self, "Error", message)
+
+    # ═══════════════════════════════════════════════════════════════
+    # SCHEDULE
+    # ═══════════════════════════════════════════════════════════════
+
+    def _on_schedule_toggled(self, checked: bool):
+        if checked:
+            self._start_schedule()
+        else:
+            self._stop_schedule()
+
+    def _start_schedule(self):
+        interval_ms = self.interval_spin.value() * 60 * 1000
+        self._schedule_timer = QTimer(self)
+        self._schedule_timer.timeout.connect(self._scheduled_run)
+        self._schedule_timer.start(interval_ms)
+        self._scheduled = True
+        self._append_log("INFO", f"Scheduled every {self.interval_spin.value()} minutes")
+
+    def _stop_schedule(self):
+        if self._schedule_timer:
+            self._schedule_timer.stop()
+            self._schedule_timer = None
+        self._scheduled = False
+        self._append_log("INFO", "Schedule stopped")
+
+    def _scheduled_run(self):
+        if self.worker and self.worker.isRunning():
+            return
+        self._on_start()
+
+    # ═══════════════════════════════════════════════════════════════
+    # UI STATE
+    # ═══════════════════════════════════════════════════════════════
+
+    def _set_running(self, running: bool):
+        self.start_btn.setEnabled(not running)
+        self.stop_btn.setEnabled(running)
+        self.single_post_btn.setEnabled(not running)
+        self.rebuild_btn.setEnabled(not running)
+        self.status_btn.setEnabled(not running)
+        self.limit_spin.setEnabled(not running)
+        self.batch_spin.setEnabled(not running)
+        self.parallel_spin.setEnabled(not running)
+        self.type_combo.setEnabled(not running)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._load_profiles()

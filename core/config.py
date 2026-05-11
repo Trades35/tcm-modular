@@ -1,90 +1,265 @@
 """
-Central configuration manager for TCM Modular.
-Ported from v0.4.0 — same API, same singleton pattern.
+Application configuration — singleton, thread-safe.
+Supports blog profiles with per-blog config storage.
 """
 
 import json
 import logging
+import os
+import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_CONFIG_PATH = Path("config.json")
-
-DEFAULT_CONFIG = {
-    "version": "0.0.0.1-beta",
-    "active_profile": 0,
-    "profiles": [],
-    "global": {
-        "limit": 1000,
-        "batch": 20,       # API v2 limit
-        "parallel_count": 4,
-        "content_type": "all",
-        "schedule_enabled": False,
-        "schedule_interval": 60,
-    },
-    "publisher": {
-        "consumer_key": "",
-        "consumer_secret": "",
-        "oauth_token": "",
-        "oauth_secret": "",
-        "queue_dir": "queue",
-        "uploaded_dir": "uploaded",
-        "ai_captions": {
-            "enabled": False,
-            "gemini_api_key": "",
-            "model": "gemini-2.5-flash",
-            "prompt": "Write a short, casual caption for this image. Keep it under 200 characters. No hashtags.",
-        },
-    },
-}
-
 
 class Config:
-    """Central configuration manager with clean property access."""
+    """
+    Singleton configuration manager.
+    Stores API keys, paths, AI settings, and blog profiles.
+    Each blog profile saves its config in its own output directory.
+    """
 
-    def __init__(self, config_path: Path = DEFAULT_CONFIG_PATH):
-        self._path = config_path
-        self._data: Dict = DEFAULT_CONFIG.copy()
+    _instance = None
+    _lock = threading.Lock()
+
+    def __new__(cls):
+        if cls._instance is None:
+            with cls._lock:
+                if cls._instance is None:
+                    cls._instance = super().__new__(cls)
+                    cls._instance._initialized = False
+        return cls._instance
+
+    def __init__(self):
+        if self._initialized:
+            return
+        self._initialized = True
+        self._lock = threading.Lock()
+
+        # Default config path (used when no active blog)
+        self._config_dir = Path.cwd()
+        self._config_path = self._config_dir / "config.json"
+
+        # Default settings
+        self._data = {
+            # Tumblr API keys
+            "tumblr_consumer_key": "",
+            "tumblr_consumer_secret": "",
+            "tumblr_oauth_token": "",
+            "tumblr_oauth_secret": "",
+
+            # Gemini AI
+            "ai_gemini_api_key": "",
+            "ai_enabled": False,
+            "ai_model": "gemini-2.0-flash",
+            "ai_prompt": "Describe this image in a single engaging sentence. Keep it under 200 characters. No hashtags.",
+
+            # Blog profiles
+            "profiles": [],
+
+            # Publisher settings
+            "publisher_settings": {
+                "queue_dir": "queue",
+                "uploaded_dir": "uploaded",
+                "ai_captions": {
+                    "enabled": False,
+                },
+            },
+
+            # Archiver settings
+            "archiver_settings": {
+                "default_limit": 1000,
+                "default_batch_size": 20,
+                "parallel_downloads": 4,
+                "content_type": "all",
+            },
+
+            # Active profile
+            "active_profile": None,
+        }
+
+        # Load from disk
         self._load()
 
-    def _load(self):
-        if self._path.exists():
-            try:
-                with open(self._path) as f:
-                    loaded = json.load(f)
-                self._merge(self._data, loaded)
-            except Exception as e:
-                logger.warning(f"Failed to load config: {e}")
+    # ── Path Management ────────────────────────────────────────────
 
-    def _merge(self, base: Dict, override: Dict):
-        for key, value in override.items():
-            if key in base and isinstance(base[key], dict) and isinstance(value, dict):
-                self._merge(base[key], value)
-            else:
-                base[key] = value
+    @property
+    def config_path(self) -> Path:
+        """Current config file path."""
+        return self._config_path
 
-    def save(self):
+    def set_blog_config_dir(self, blog_output_dir: str) -> None:
+        """
+        Point config to a blog's output directory.
+        Each blog stores its own config.json alongside its downloads.
+        """
+        blog_dir = Path(blog_output_dir).resolve()
+        blog_dir.mkdir(parents=True, exist_ok=True)
+
+        with self._lock:
+            # Save current config before switching
+            self._save()
+
+            # Switch to blog-specific config
+            self._config_dir = blog_dir
+            self._config_path = blog_dir / "config.json"
+
+            # Load blog-specific config (or use defaults)
+            self._load()
+
+            logger.info(f"Config switched to: {self._config_path}")
+
+    def set_app_config_dir(self) -> None:
+        """
+        Switch back to the application-level config.
+        Used for global settings (API keys, profiles list).
+        """
+        with self._lock:
+            self._save()
+            self._config_dir = Path.cwd()
+            self._config_path = self._config_dir / "config.json"
+            self._load()
+            logger.info(f"Config switched to app-level: {self._config_path}")
+
+    # ── Load / Save ────────────────────────────────────────────────
+
+    def _load(self) -> None:
+        """Load configuration from the current config path."""
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self._path, "w") as f:
-                json.dump(self._data, f, indent=2)
+            if self._config_path.exists():
+                with open(self._config_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                # Merge loaded data with defaults (so new keys always exist)
+                for key, value in loaded.items():
+                    if key in self._data:
+                        if isinstance(self._data[key], dict) and isinstance(value, dict):
+                            self._data[key].update(value)
+                        else:
+                            self._data[key] = value
+                logger.debug(f"Config loaded from: {self._config_path}")
+            else:
+                logger.debug(f"No config found at {self._config_path}, using defaults")
         except Exception as e:
-            logger.warning(f"Failed to save config: {e}")
+            logger.warning(f"Failed to load config: {e}")
+
+    def save(self) -> None:
+        """Save current configuration to disk."""
+        with self._lock:
+            self._save()
+
+    def _save(self) -> None:
+        """Internal save without lock (caller must hold lock)."""
+        try:
+            self._config_dir.mkdir(parents=True, exist_ok=True)
+            with open(self._config_path, "w", encoding="utf-8") as f:
+                json.dump(self._data, f, indent=2, default=str)
+            logger.debug(f"Config saved to: {self._config_path}")
+        except Exception as e:
+            logger.error(f"Failed to save config: {e}")
+
+    # ── Property Accessors ─────────────────────────────────────────
+
+    # Tumblr API keys
+    @property
+    def tumblr_consumer_key(self) -> str:
+        return self._data.get("tumblr_consumer_key", "")
+
+    @tumblr_consumer_key.setter
+    def tumblr_consumer_key(self, value: str):
+        self._data["tumblr_consumer_key"] = value
 
     @property
-    def version(self) -> str:
-        return self._data.get("version", "0.0.0.1-beta")
+    def tumblr_consumer_secret(self) -> str:
+        return self._data.get("tumblr_consumer_secret", "")
+
+    @tumblr_consumer_secret.setter
+    def tumblr_consumer_secret(self, value: str):
+        self._data["tumblr_consumer_secret"] = value
 
     @property
-    def active_profile_index(self) -> int:
-        return self._data.get("active_profile", 0)
+    def tumblr_oauth_token(self) -> str:
+        return self._data.get("tumblr_oauth_token", "")
 
-    @active_profile_index.setter
-    def active_profile_index(self, value: int):
-        self._data["active_profile"] = value
+    @tumblr_oauth_token.setter
+    def tumblr_oauth_token(self, value: str):
+        self._data["tumblr_oauth_token"] = value
 
+    @property
+    def tumblr_oauth_secret(self) -> str:
+        return self._data.get("tumblr_oauth_secret", "")
+
+    @tumblr_oauth_secret.setter
+    def tumblr_oauth_secret(self, value: str):
+        self._data["tumblr_oauth_secret"] = value
+
+    @property
+    def has_tumblr_keys(self) -> bool:
+        return bool(
+            self.tumblr_consumer_key
+            and self.tumblr_consumer_secret
+            and self.tumblr_oauth_token
+            and self.tumblr_oauth_secret
+        )
+
+    # Gemini AI
+    @property
+    def ai_gemini_api_key(self) -> str:
+        return self._data.get("ai_gemini_api_key", "")
+
+    @ai_gemini_api_key.setter
+    def ai_gemini_api_key(self, value: str):
+        self._data["ai_gemini_api_key"] = value
+
+    @property
+    def ai_enabled(self) -> bool:
+        return self._data.get("ai_enabled", False)
+
+    @ai_enabled.setter
+    def ai_enabled(self, value: bool):
+        self._data["ai_enabled"] = value
+
+    @property
+    def ai_model(self) -> str:
+        return self._data.get("ai_model", "gemini-2.0-flash")
+
+    @ai_model.setter
+    def ai_model(self, value: str):
+        self._data["ai_model"] = value
+
+    @property
+    def ai_prompt(self) -> str:
+        return self._data.get("ai_prompt", "")
+
+    @ai_prompt.setter
+    def ai_prompt(self, value: str):
+        self._data["ai_prompt"] = value
+
+    @property
+    def has_gemini_key(self) -> bool:
+        return bool(self.ai_gemini_api_key)
+
+    @property
+    def ai_settings(self) -> dict:
+        return {
+            "enabled": self.ai_enabled,
+            "model": self.ai_model,
+            "prompt": self.ai_prompt,
+            "api_key": self.ai_gemini_api_key,
+        }
+
+    @ai_settings.setter
+    def ai_settings(self, value: dict):
+        if "enabled" in value:
+            self.ai_enabled = value["enabled"]
+        if "model" in value:
+            self.ai_model = value["model"]
+        if "prompt" in value:
+            self.ai_prompt = value["prompt"]
+        if "api_key" in value:
+            self.ai_gemini_api_key = value["api_key"]
+
+    # Profiles
     @property
     def profiles(self) -> List[Dict]:
         return self._data.get("profiles", [])
@@ -93,134 +268,86 @@ class Config:
     def profiles(self, value: List[Dict]):
         self._data["profiles"] = value
 
-    def get_active_profile(self) -> Dict:
-        profiles = self.profiles
-        idx = self.active_profile_index
-        return profiles[idx] if 0 <= idx < len(profiles) else {}
+    def add_profile(self, blog_name: str, output_dir: str) -> None:
+        """Add a new blog profile."""
+        profile = {
+            "name": blog_name,
+            "output_dir": str(Path(output_dir).resolve()),
+        }
+        profiles = self._data.get("profiles", [])
+        # Don't add duplicates
+        if not any(p["name"] == blog_name for p in profiles):
+            profiles.append(profile)
+            self._data["profiles"] = profiles
+            self.save()
+            logger.info(f"Profile added: {blog_name} -> {output_dir}")
 
-    def get_active_blog_name(self) -> str:
-        return self.get_active_profile().get("name", "")
+    def remove_profile(self, blog_name: str) -> None:
+        """Remove a blog profile."""
+        profiles = self._data.get("profiles", [])
+        self._data["profiles"] = [p for p in profiles if p["name"] != blog_name]
+        self.save()
+        logger.info(f"Profile removed: {blog_name}")
 
-    def get_active_output_dir(self) -> str:
-        return self.get_active_profile().get("output", "tumblr_smart")
-
-    def get_last_seen_post_id(self) -> Optional[str]:
-        return self.get_active_profile().get("last_seen_post_id")
-
-    def set_last_seen_post_id(self, post_id: str):
-        profiles = self.profiles
-        idx = self.active_profile_index
-        if 0 <= idx < len(profiles):
-            profiles[idx]["last_seen_post_id"] = post_id
-            self.profiles = profiles
-
-    @property
-    def global_settings(self) -> Dict:
-        return self._data.get("global", {})
-
-    @global_settings.setter
-    def global_settings(self, value: Dict):
-        self._data["global"] = value
-
-    @property
-    def download_limit(self) -> int:
-        return self.global_settings.get("limit", 1000)
+    def get_profile(self, blog_name: str) -> Optional[Dict]:
+        """Get a profile by blog name."""
+        for p in self.profiles:
+            if p.get("name") == blog_name:
+                return p
+        return None
 
     @property
-    def batch_size(self) -> int:
-        return self.global_settings.get("batch", 20)
+    def active_profile(self) -> Optional[str]:
+        return self._data.get("active_profile")
 
-    @property
-    def parallel_count(self) -> int:
-        return self.global_settings.get("parallel_count", 4)
+    @active_profile.setter
+    def active_profile(self, value: Optional[str]):
+        self._data["active_profile"] = value
 
-    @property
-    def content_type(self) -> str:
-        return self.global_settings.get("content_type", "all")
-
-    @property
-    def schedule_enabled(self) -> bool:
-        return self.global_settings.get("schedule_enabled", False)
-
-    @property
-    def schedule_interval(self) -> int:
-        return self.global_settings.get("schedule_interval", 60)
-
-    @property
-    def publisher_settings(self) -> Dict:
-        return self._data.get("publisher", {})
-
-    @publisher_settings.setter
-    def publisher_settings(self, value: Dict):
-        self._data["publisher"] = value
-
-    @property
-    def tumblr_consumer_key(self) -> str:
-        return self.publisher_settings.get("consumer_key", "")
-
-    @property
-    def tumblr_consumer_secret(self) -> str:
-        return self.publisher_settings.get("consumer_secret", "")
-
-    @property
-    def tumblr_oauth_token(self) -> str:
-        return self.publisher_settings.get("oauth_token", "")
-
-    @property
-    def tumblr_oauth_secret(self) -> str:
-        return self.publisher_settings.get("oauth_secret", "")
-
+    # Publisher paths
     @property
     def queue_dir(self) -> str:
-        return self.publisher_settings.get("queue_dir", "queue")
+        return self._data.get("publisher_settings", {}).get("queue_dir", "queue")
 
     @property
     def uploaded_dir(self) -> str:
-        return self.publisher_settings.get("uploaded_dir", "uploaded")
+        return self._data.get("publisher_settings", {}).get("uploaded_dir", "uploaded")
 
     @property
-    def ai_settings(self) -> Dict:
-        return self.publisher_settings.get("ai_captions", {})
+    def publisher_settings(self) -> dict:
+        return self._data.get("publisher_settings", {})
+
+    @publisher_settings.setter
+    def publisher_settings(self, value: dict):
+        self._data["publisher_settings"] = value
+
+    # Archiver settings
+    @property
+    def archiver_settings(self) -> dict:
+        return self._data.get("archiver_settings", {})
+
+    @archiver_settings.setter
+    def archiver_settings(self, value: dict):
+        self._data["archiver_settings"] = value
 
     @property
-    def ai_enabled(self) -> bool:
-        return self.ai_settings.get("enabled", False)
+    def default_limit(self) -> int:
+        return self.archiver_settings.get("default_limit", 1000)
 
     @property
-    def ai_gemini_api_key(self) -> str:
-        return self.ai_settings.get("gemini_api_key", "")
+    def default_batch_size(self) -> int:
+        return self.archiver_settings.get("default_batch_size", 20)
 
     @property
-    def ai_model(self) -> str:
-        return self.ai_settings.get("model", "gemini-2.5-flash")
+    def parallel_downloads(self) -> int:
+        return self.archiver_settings.get("parallel_downloads", 4)
 
     @property
-    def ai_prompt(self) -> str:
-        return self.ai_settings.get("prompt", "Write a short, casual caption for this image.")
-
-    @property
-    def has_tumblr_keys(self) -> bool:
-        return all([self.tumblr_consumer_key, self.tumblr_consumer_secret,
-                    self.tumblr_oauth_token, self.tumblr_oauth_secret])
-
-    @property
-    def has_gemini_key(self) -> bool:
-        return bool(self.ai_gemini_api_key)
+    def content_type(self) -> str:
+        return self.archiver_settings.get("content_type", "all")
 
 
-# ── Singleton ─────────────────────────────────────────────────────
-
-_config_instance: Optional[Config] = None
-
-
-def get_config(config_path: Path = DEFAULT_CONFIG_PATH) -> Config:
-    global _config_instance
-    if _config_instance is None:
-        _config_instance = Config(config_path)
-    return _config_instance
-
-
-def reload_config(config_path: Path = DEFAULT_CONFIG_PATH) -> Config:
-    global _config_instance
-    _config_instance = Config(config_path)
-    return _config_instance
+# Singleton instance getter
+def get_config() -> Config:
+    """Get the global Config singleton."""
+    return Config()
