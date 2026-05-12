@@ -70,11 +70,9 @@ class SettingsService:
             return False, "Gemini API key is required."
 
         try:
-            import google.generativeai as genai
-
-            genai.configure(api_key=api_key)
-            # List models to verify key works
-            models = genai.list_models()
+            from google import genai
+            client = genai.Client(api_key=api_key)
+            models = client.models.list()
 
             gemini_models = [m.name for m in models if "gemini" in m.name.lower()]
             if gemini_models:

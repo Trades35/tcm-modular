@@ -44,8 +44,6 @@ class ArchiverService:
 
         # Config
         self.cfg = get_config()
-
-        # Switch config to this blog's directory
         self.cfg.set_blog_config_dir(str(self.output_dir))
 
         # Tumblr client
@@ -63,6 +61,7 @@ class ArchiverService:
 
         # Progress callback (set by worker)
         self._progress_callback = None
+        self._log_callback = None  # (level, message) callback
 
         # Counters
         self.reset_counters()
@@ -87,6 +86,13 @@ class ArchiverService:
     @property
     def is_ready(self) -> bool:
         return self.tumblr_client is not None
+
+    def _log(self, level: str, message: str):
+        """Log to both logger and optional callback."""
+        log_func = getattr(logger, level.lower(), logger.info)
+        log_func(message)
+        if self._log_callback:
+            self._log_callback(level, message)
 
     def get_stats(self) -> dict:
         return {
@@ -125,12 +131,9 @@ class ArchiverService:
         stop_flag=None,
         stop_after_post_id: str = None,
     ) -> List[Dict]:
-        """
-        Fetch unprocessed posts from Tumblr API v2.
-        Smart scan: checks newest post first, stops instantly if nothing new.
-        """
+        """Fetch unprocessed posts from Tumblr API v2."""
         if not self.is_ready:
-            logger.error("Tumblr client not ready. Check API keys in Settings.")
+            self._log("ERROR", "Tumblr client not ready. Check API keys in Settings.")
             return []
 
         self._progress_callback = progress_callback
@@ -141,12 +144,21 @@ class ArchiverService:
         consecutive_fully_processed = 0
         total_available = 0
         batch_num = 0
+        total_text_posts_found = 0
 
-        logger.info(f"Fetching posts from {self.blog_name} (API v2)...")
+        self._log("INFO", f"{'='*60}")
+        self._log("INFO", f"📥 FETCHING POSTS FROM: {self.blog_name}")
+        self._log("INFO", f"{'='*60}")
+        self._log("INFO", f"Settings: limit={limit}, content_type={content_type}, batch_size={batch_size}")
+        self._log("INFO", f"Output: {self.output_dir}")
+
+        # Show what's already in the database
+        db_status = self.db.get_status()
+        self._log("INFO", f"Database: {db_status['total_images']} images, {db_status['total_videos']} videos from {db_status['total_processed']} posts")
 
         while len(all_posts) < limit:
             if stop_flag and stop_flag():
-                logger.info("Fetch aborted by user")
+                self._log("INFO", "⏹ Fetch aborted by user")
                 break
 
             batch_num += 1
@@ -164,9 +176,9 @@ class ArchiverService:
 
             except Exception as e:
                 consecutive_failures += 1
-                logger.error(f"API error: {e}")
+                self._log("ERROR", f"API error (attempt {consecutive_failures}/3): {e}")
                 if consecutive_failures >= 3:
-                    logger.error("Too many consecutive failures")
+                    self._log("ERROR", "Too many consecutive failures — stopping fetch")
                     break
                 time.sleep(5)
                 continue
@@ -175,24 +187,39 @@ class ArchiverService:
             total_available = response.get("total_posts", 0)
 
             if not posts:
-                logger.info("No more posts available")
+                self._log("INFO", "No more posts available from API")
                 break
 
             # ── Smart Scan (first batch only) ────────────────────
             if not first_batch_checked:
                 first_batch_checked = True
                 newest_post_id = str(posts[0].get("id", ""))
+                newest_type = posts[0].get("type", "unknown")
+                newest_date = posts[0].get("date", "unknown")
+
+                self._log("INFO", f"🔍 Smart Scan: checking newest post...")
+                self._log("INFO", f"   Newest post ID: {newest_post_id}")
+                self._log("INFO", f"   Type: {newest_type}")
+                self._log("INFO", f"   Date: {newest_date}")
+
                 if self.db.is_post_processed(newest_post_id):
-                    logger.info(f"✅ Smart scan: newest post {newest_post_id} already processed. Nothing new!")
+                    self._log("INFO", f"✅ Smart Scan: newest post ALREADY PROCESSED — nothing new!")
+                    self._log("INFO", f"   Total posts available on blog: {total_available}")
                     break
                 else:
-                    logger.info(f"🆕 New content detected! Total available: {total_available}")
+                    self._log("INFO", f"🆕 Smart Scan: NEW CONTENT DETECTED!")
+                    self._log("INFO", f"   Total posts available on blog: {total_available}")
 
-            # ── Count post types in this batch ───────────────────
-            photo_count = sum(1 for p in posts if p.get("type") == "photo")
-            video_count = sum(1 for p in posts if p.get("type") == "video")
-            text_count = sum(1 for p in posts if p.get("type") not in ("photo", "video"))
-            logger.info(f"Fetching batch {batch_num}... ({photo_count} photos, {video_count} videos, {text_count} text)")
+            # ── Batch analysis ───────────────────────────────────
+            batch_photos = [p for p in posts if p.get("type") == "photo"]
+            batch_videos = [p for p in posts if p.get("type") == "video"]
+            batch_text = [p for p in posts if p.get("type") not in ("photo", "video")]
+
+            self._log("INFO", f"")
+            self._log("INFO", f"── Batch {batch_num} (offset={offset}, size={len(posts)}) ──")
+            self._log("INFO", f"   📷 Photos: {len(batch_photos)}")
+            self._log("INFO", f"   🎥 Videos: {len(batch_videos)}")
+            self._log("INFO", f"   📝 Text/Other: {len(batch_text)}")
 
             # ── Smart Resume ─────────────────────────────────────
             if stop_after_post_id:
@@ -200,51 +227,75 @@ class ArchiverService:
                 for p in posts:
                     pid = str(p.get("id", ""))
                     if pid == stop_after_post_id:
-                        logger.info(f"🛑 Smart resume: reached last-seen post {stop_after_post_id}.")
+                        self._log("INFO", f"🛑 Smart Resume: reached last-seen post {stop_after_post_id}")
                         break
                     if not self.db.is_post_processed(pid):
                         new_unprocessed.append(p)
                 all_posts.extend(new_unprocessed)
-                logger.info(f"Added {len(new_unprocessed)} new posts. Stopping fetch.")
+                self._log("INFO", f"   Added {len(new_unprocessed)} new posts. Stopping fetch.")
                 if progress_callback:
                     progress_callback(len(all_posts), limit)
                 break
 
-            # ── Filter to unprocessed posts ──────────────────────
+            # ── Filter to unprocessed ────────────────────────────
+            already_processed = [p for p in posts if self.db.is_post_processed(str(p.get("id", "")))]
             new_posts = [p for p in posts if not self.db.is_post_processed(str(p.get("id", "")))]
+
+            if already_processed:
+                self._log("INFO", f"   ⏭ Already processed in this batch: {len(already_processed)}")
 
             # Text-only post detection
             text_only = [p for p in new_posts if p.get("type") not in ("photo", "video")]
             if text_only:
-                logger.info(f"  {len(text_only)} text-only post(s) in this batch")
+                total_text_posts_found += len(text_only)
+                self._log("INFO", f"   📝 Text-only posts found (will save text, skip media): {len(text_only)}")
+                for tp in text_only:
+                    tpid = str(tp.get("id", "?"))
+                    tptitle = (tp.get("title") or tp.get("caption") or "")[:60]
+                    self._log("INFO", f"      • Post {tpid}: \"{tptitle}...\"" if len(tptitle) >= 60 else f"      • Post {tpid}: \"{tptitle}\"")
 
+            # Content type filtering
             if content_type == "video":
+                filtered_out = [p for p in new_posts if p.get("type") != "video"]
                 new_posts = [p for p in new_posts if p.get("type") == "video"]
+                if filtered_out:
+                    self._log("INFO", f"   🔽 Filtered out (video-only mode): {len(filtered_out)}")
             elif content_type == "photo":
+                filtered_out = [p for p in new_posts if p.get("type") != "photo"]
                 new_posts = [p for p in new_posts if p.get("type") == "photo"]
+                if filtered_out:
+                    self._log("INFO", f"   🔽 Filtered out (photo-only mode): {len(filtered_out)}")
 
             if new_posts:
                 all_posts.extend(new_posts)
                 consecutive_fully_processed = 0
-                logger.info(f"Added {len(new_posts)} new posts (total: {len(all_posts)}/{limit})")
+                self._log("INFO", f"   ✅ Added to queue: {len(new_posts)} posts")
+                self._log("INFO", f"   📊 Total queued so far: {len(all_posts)}/{limit}")
             else:
                 consecutive_fully_processed += 1
-                logger.info(f"All {len(posts)} posts in this batch already processed")
+                self._log("INFO", f"   ℹ️ All {len(posts)} posts in this batch already processed")
                 if consecutive_fully_processed >= 2:
-                    logger.info("🛑 Two consecutive fully-processed batches. Stopping fetch.")
+                    self._log("INFO", "🛑 Two consecutive fully-processed batches — stopping fetch")
                     break
 
             if progress_callback:
                 progress_callback(len(all_posts), limit)
 
             if offset + len(posts) >= total_available:
-                logger.info("Reached end of available posts")
+                self._log("INFO", "Reached end of available posts")
                 break
 
             offset += len(posts)
             time.sleep(0.5)
 
-        logger.info(f"Total new posts to process: {len(all_posts)}")
+        self._log("INFO", f"{'='*60}")
+        self._log("INFO", f"📊 FETCH SUMMARY")
+        self._log("INFO", f"{'='*60}")
+        self._log("INFO", f"   Total new posts found: {len(all_posts)}")
+        self._log("INFO", f"   Text-only posts (text saved, no media): {total_text_posts_found}")
+        self._log("INFO", f"   Posts with media to download: {len(all_posts) - total_text_posts_found}")
+        self._log("INFO", f"{'='*60}")
+
         return all_posts[:limit]
 
     # ═══════════════════════════════════════════════════════════════
@@ -284,10 +335,12 @@ class ArchiverService:
                     f.write(f"CAPTION:\n{clean}\n\n")
                 if tags:
                     f.write(f"TAGS:\n{tags}\n")
-            logger.info(f"💾 Saved text: {text_file.name}")
+
+            caption_preview = caption[:60] if caption else (title[:60] if title else "no text")
+            self._log("INFO", f"   💾 Text saved: {text_file.name} — \"{caption_preview}...\"" if len(caption_preview) >= 60 else f"   💾 Text saved: {text_file.name} — \"{caption_preview}\"")
             return True
         except Exception as e:
-            logger.error(f"Error saving text file: {e}")
+            self._log("ERROR", f"   ❌ Error saving text: {e}")
             return False
 
     # ═══════════════════════════════════════════════════════════════
@@ -321,7 +374,6 @@ class ArchiverService:
             video_url = post.get("video_url")
             if video_url:
                 videos.append(video_url)
-            # Also check player embed for other formats
             player = post.get("player", [])
             if isinstance(player, list):
                 for p in player:
@@ -343,7 +395,10 @@ class ArchiverService:
                         images.append(m)
 
         # Deduplicate
-        return list(dict.fromkeys(images)), list(dict.fromkeys(videos))
+        images = list(dict.fromkeys(images))
+        videos = list(dict.fromkeys(videos))
+
+        return images, videos
 
     # ═══════════════════════════════════════════════════════════════
     # DOWNLOAD IMAGE
@@ -351,25 +406,31 @@ class ArchiverService:
 
     def download_image(self, img_url: str, post_id: str, img_number: int = 1, post_url: str = None) -> Optional[dict]:
         """Download a single image with dedup and validation."""
+        filename_short = Path(urlparse(img_url).path).name or img_url[-40:]
+
         if self.db.is_image_downloaded(img_url):
-            logger.info(f"⏭️  Already downloaded: {img_url[:80]}")
+            self._log("INFO", f"      ⏭ Image #{img_number}: already downloaded — {filename_short}")
             self._images_skipped += 1
             return None
 
+        self._log("INFO", f"      📥 Downloading image #{img_number}: {filename_short}")
+
         response = self._request_with_retry(img_url, timeout=30)
         if response is None or response.status_code != 200:
+            self._log("ERROR", f"      ❌ Image #{img_number}: HTTP {getattr(response, 'status_code', 'N/A')}")
             self.db.record_failed_download(post_id, img_url, "HTTP error", "image")
             self._errors += 1
             return None
 
         content = response.content
         if len(content) < 100:
+            self._log("WARNING", f"      ⚠ Image #{img_number}: too small ({len(content)} bytes), skipping")
             return None
 
         content_hash = self._hash_bytes(content)
         existing = self.db.is_duplicate_by_hash(content_hash, "image")
         if existing:
-            logger.info(f"⏭️  Duplicate image: {existing}")
+            self._log("INFO", f"      ⏭ Image #{img_number}: duplicate of {existing}")
             self._images_skipped += 1
             return None
 
@@ -392,7 +453,7 @@ class ArchiverService:
 
         is_valid, width, height = self._validate_image(filepath)
         if not is_valid:
-            logger.warning(f"Invalid image: {filename}")
+            self._log("WARNING", f"      ⚠ Image #{img_number}: validation failed, removing {filename}")
             filepath.unlink()
             self._errors += 1
             return None
@@ -401,7 +462,8 @@ class ArchiverService:
             post_id, img_url, filename, len(content), content_hash,
             "image", width, height, post_url=post_url,
         )
-        logger.info(f"✅ Image: {filename} ({len(content):,} bytes, {width}x{height})")
+        size_kb = len(content) / 1024
+        self._log("INFO", f"      ✅ Image #{img_number}: {filename} ({size_kb:.1f} KB, {width}x{height})")
         self._images_downloaded += 1
         return {"post_id": post_id, "url": img_url, "filename": filename, "size": len(content), "type": "image"}
 
@@ -411,13 +473,19 @@ class ArchiverService:
 
     def download_video(self, vid_url: str, post_id: str, vid_number: int = 1, post_url: str = None) -> Optional[dict]:
         """Download a single video (streamed to disk)."""
+        filename_short = Path(urlparse(vid_url).path).name or vid_url[-40:]
+
         if self.db.is_video_downloaded(vid_url):
+            self._log("INFO", f"      ⏭ Video #{vid_number}: already downloaded — {filename_short}")
             self._videos_skipped += 1
             return None
+
+        self._log("INFO", f"      📥 Downloading video #{vid_number}: {filename_short}")
 
         clean_url = vid_url.split("?")[0] if "?" in vid_url else vid_url
         response = self._request_with_retry(clean_url, timeout=120, stream=True)
         if response is None or response.status_code != 200:
+            self._log("ERROR", f"      ❌ Video #{vid_number}: HTTP error")
             self._errors += 1
             return None
 
@@ -436,12 +504,14 @@ class ArchiverService:
                     file_size += len(chunk)
 
         if file_size < 1000:
+            self._log("WARNING", f"      ⚠ Video #{vid_number}: too small ({file_size} bytes), removing")
             filepath.unlink()
             self._errors += 1
             return None
 
         content_hash = self._hash_file(filepath)
         if self.db.is_duplicate_by_hash(content_hash, "video"):
+            self._log("INFO", f"      ⏭ Video #{vid_number}: duplicate hash, removing {filename}")
             filepath.unlink()
             self._videos_skipped += 1
             return None
@@ -450,7 +520,8 @@ class ArchiverService:
             post_id, vid_url, filename, file_size, content_hash,
             "video", post_url=post_url,
         )
-        logger.info(f"✅ Video: {filename} ({file_size:,} bytes)")
+        size_mb = file_size / 1024 / 1024
+        self._log("INFO", f"      ✅ Video #{vid_number}: {filename} ({size_mb:.1f} MB)")
         self._videos_downloaded += 1
         return {"post_id": post_id, "url": vid_url, "filename": filename, "size": file_size, "type": "video"}
 
@@ -469,7 +540,7 @@ class ArchiverService:
             return 0, 0
 
         parallel_count = max(1, min(parallel_count, len(tasks), 8))
-        logger.info(f"⏳ Downloading {len(tasks)} files with {parallel_count} parallel workers...")
+        self._log("INFO", f"      ⏳ Parallel download: {len(tasks)} files with {parallel_count} workers...")
 
         img_dl = vid_dl = 0
 
@@ -497,7 +568,8 @@ class ArchiverService:
                             img_dl += 1
                         else:
                             vid_dl += 1
-                except Exception:
+                except Exception as e:
+                    self._log("ERROR", f"      ❌ Parallel task failed: {e}")
                     self._errors += 1
 
         return img_dl, vid_dl
@@ -508,20 +580,40 @@ class ArchiverService:
 
     def process_post(self, post: Dict, post_id: str, parallel_count: int = 1, stop_flag=None) -> Tuple[int, int]:
         """Process a single post: save text, extract & download media."""
+        post_type = post.get("type", "unknown")
         post_url = post.get("post_url", f"https://{self.blog_name}.tumblr.com/post/{post_id}")
+        note_count = post.get("note_count", 0)
+        tags_list = post.get("tags", [])
+
+        self._log("INFO", f"")
+        self._log("INFO", f"   {'─'*50}")
+        self._log("INFO", f"   📌 Post {post_id}")
+        self._log("INFO", f"      Type: {post_type}")
+        self._log("INFO", f"      URL: {post_url}")
+        if note_count:
+            self._log("INFO", f"      Notes: {note_count}")
+        if tags_list:
+            self._log("INFO", f"      Tags: {', '.join(tags_list[:10])}")
 
         # Save text first
-        if self.save_post_text(post, post_id):
+        text_saved = self.save_post_text(post, post_id)
+        if text_saved:
             self._text_saved += 1
 
         # Extract media
         image_urls, video_urls = self.extract_media(post)
 
         if not image_urls and not video_urls:
-            self.db.record_post_processed(post_id, post_type=post.get("type", "unknown"))
+            if post_type not in ("photo", "video"):
+                self._log("INFO", f"      ℹ️ Text-only post — no media to download")
+            else:
+                self._log("WARNING", f"      ⚠ No media URLs found for {post_type} post")
+            self.db.record_post_processed(post_id, post_type=post_type)
             self._posts_processed += 1
             return 0, 0
 
+        self._log("INFO", f"      📷 Images found: {len(image_urls)}")
+        self._log("INFO", f"      🎥 Videos found: {len(video_urls)}")
         self._images_found += len(image_urls)
         self._videos_found += len(video_urls)
 
@@ -544,9 +636,11 @@ class ArchiverService:
                     vid_dl += 1
                 time.sleep(1)
 
+        self._log("INFO", f"      📊 Post summary: {img_dl} images, {vid_dl} videos downloaded")
+
         self.db.record_post_processed(
             post_id, bool(image_urls), bool(video_urls),
-            len(image_urls), len(video_urls), post.get("type", "unknown"),
+            len(image_urls), len(video_urls), post_type,
         )
         self._posts_processed += 1
         return img_dl, vid_dl
@@ -555,13 +649,16 @@ class ArchiverService:
         """Download a single post by ID."""
         if not self.is_ready:
             return 0, 0
+        self._log("INFO", f"Fetching specific post: {post_id}")
         try:
             response = self.tumblr_client.posts(self.blog_name, id=post_id)
             posts = response.get("posts", [])
             if posts:
                 return self.process_post(posts[0], post_id, parallel_count=1)
+            else:
+                self._log("WARNING", f"No post found with ID {post_id}")
         except Exception as e:
-            logger.error(f"Error fetching post {post_id}: {e}")
+            self._log("ERROR", f"Error fetching post {post_id}: {e}")
         self._posts_processed += 1
         return 0, 0
 
@@ -571,30 +668,34 @@ class ArchiverService:
 
     def rebuild_database(self, progress_callback=None, stop_flag=None):
         """Rebuild database from files on disk."""
-        logger.info("Rebuilding database from disk...")
+        self._log("INFO", f"{'='*60}")
+        self._log("INFO", "🔨 REBUILDING DATABASE FROM DISK")
+        self._log("INFO", f"{'='*60}")
 
         c = self.db.conn.cursor()
         for table in ["downloaded_images", "downloaded_videos", "post_text", "processed_posts", "failed_downloads"]:
             c.execute(f"DELETE FROM {table}")
         self.db.conn.commit()
+        self._log("INFO", "Cleared existing database records")
 
         files_to_scan = []
         if self.images_dir.exists():
-            files_to_scan.extend(
-                (f, "image") for f in sorted(self.images_dir.iterdir())
-                if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg", ".png", ".gif", ".webp")
-            )
+            img_files = [f for f in sorted(self.images_dir.iterdir())
+                        if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg", ".png", ".gif", ".webp")]
+            files_to_scan.extend((f, "image") for f in img_files)
+            self._log("INFO", f"Found {len(img_files)} image files on disk")
         if self.videos_dir.exists():
-            files_to_scan.extend(
-                (f, "video") for f in sorted(self.videos_dir.iterdir())
-                if f.is_file() and f.suffix.lower() in (".mp4", ".webm", ".mov")
-            )
+            vid_files = [f for f in sorted(self.videos_dir.iterdir())
+                        if f.is_file() and f.suffix.lower() in (".mp4", ".webm", ".mov")]
+            files_to_scan.extend((f, "video") for f in vid_files)
+            self._log("INFO", f"Found {len(vid_files)} video files on disk")
 
         image_count = video_count = errors = 0
         total = len(files_to_scan)
 
         for idx, (fp, media_type) in enumerate(files_to_scan):
             if stop_flag and stop_flag():
+                self._log("INFO", "Rebuild aborted by user")
                 break
             if progress_callback:
                 progress_callback(idx + 1, total)
@@ -616,11 +717,17 @@ class ArchiverService:
                     image_count += 1
                 else:
                     video_count += 1
-            except Exception:
+            except Exception as e:
+                self._log("WARNING", f"Skipped {fp.name}: {e}")
                 errors += 1
 
         self.db.clear_processed_posts()
-        logger.info(f"Rebuild complete. Images: {image_count}, Videos: {video_count}, Errors: {errors}")
+        self._log("INFO", f"{'='*60}")
+        self._log("INFO", f"📊 REBUILD COMPLETE")
+        self._log("INFO", f"   Images registered: {image_count}")
+        self._log("INFO", f"   Videos registered: {video_count}")
+        self._log("INFO", f"   Errors/skipped: {errors}")
+        self._log("INFO", f"{'='*60}")
 
     # ═══════════════════════════════════════════════════════════════
     # UTILITIES

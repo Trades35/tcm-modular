@@ -59,6 +59,7 @@ class ArchiverWorker(QThread):
                 return
 
             service.reset_counters()
+            service._log_callback = lambda level, msg: self.log_message.emit(level, msg)
 
             # Fetch posts
             posts = service.fetch_posts(
