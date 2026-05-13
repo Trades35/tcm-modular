@@ -30,7 +30,6 @@ class ArchiverService:
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
-        # Subdirectories
         self.images_dir = self.output_dir / "images"
         self.videos_dir = self.output_dir / "videos"
         self.text_dir = self.output_dir / "text"
@@ -38,19 +37,15 @@ class ArchiverService:
         self.videos_dir.mkdir(exist_ok=True)
         self.text_dir.mkdir(exist_ok=True)
 
-        # Database
         self.db = db or Database(self.output_dir / "downloads.db")
         self.db.init_tables()
 
-        # Config
         self.cfg = get_config()
         self.cfg.set_blog_config_dir(str(self.output_dir))
 
-        # Tumblr client
         self.tumblr_client = None
         self._init_tumblr_client()
 
-        # HTTP session
         self.session = requests.Session()
         self.session.headers.update({
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -59,15 +54,12 @@ class ArchiverService:
             "Referer": f"https://{self.blog_name}.tumblr.com/",
         })
 
-        # Progress callback (set by worker)
         self._progress_callback = None
-        self._log_callback = None  # (level, message) callback
+        self._log_callback = None
 
-        # Counters
         self.reset_counters()
 
     def _init_tumblr_client(self):
-        """Initialize the Tumblr API v2 client."""
         if not self.cfg.has_tumblr_keys:
             logger.warning("Tumblr API keys not configured.")
             return
@@ -88,7 +80,6 @@ class ArchiverService:
         return self.tumblr_client is not None
 
     def _log(self, level: str, message: str):
-        """Log to both logger and optional callback."""
         log_func = getattr(logger, level.lower(), logger.info)
         log_func(message)
         if self._log_callback:
@@ -119,7 +110,7 @@ class ArchiverService:
         self._errors = 0
 
     # ═══════════════════════════════════════════════════════════════
-    # FETCH POSTS (API v2 with Smart Scan)
+    # FETCH POSTS
     # ═══════════════════════════════════════════════════════════════
 
     def fetch_posts(
@@ -131,7 +122,6 @@ class ArchiverService:
         stop_flag=None,
         stop_after_post_id: str = None,
     ) -> List[Dict]:
-        """Fetch unprocessed posts from Tumblr API v2."""
         if not self.is_ready:
             self._log("ERROR", "Tumblr client not ready. Check API keys in Settings.")
             return []
@@ -152,7 +142,6 @@ class ArchiverService:
         self._log("INFO", f"Settings: limit={limit}, content_type={content_type}, batch_size={batch_size}")
         self._log("INFO", f"Output: {self.output_dir}")
 
-        # Show what's already in the database
         db_status = self.db.get_status()
         self._log("INFO", f"Database: {db_status['total_images']} images, {db_status['total_videos']} videos from {db_status['total_processed']} posts")
 
@@ -190,7 +179,6 @@ class ArchiverService:
                 self._log("INFO", "No more posts available from API")
                 break
 
-            # ── Smart Scan (first batch only) ────────────────────
             if not first_batch_checked:
                 first_batch_checked = True
                 newest_post_id = str(posts[0].get("id", ""))
@@ -210,7 +198,6 @@ class ArchiverService:
                     self._log("INFO", f"🆕 Smart Scan: NEW CONTENT DETECTED!")
                     self._log("INFO", f"   Total posts available on blog: {total_available}")
 
-            # ── Batch analysis ───────────────────────────────────
             batch_photos = [p for p in posts if p.get("type") == "photo"]
             batch_videos = [p for p in posts if p.get("type") == "video"]
             batch_text = [p for p in posts if p.get("type") not in ("photo", "video")]
@@ -221,7 +208,6 @@ class ArchiverService:
             self._log("INFO", f"   🎥 Videos: {len(batch_videos)}")
             self._log("INFO", f"   📝 Text/Other: {len(batch_text)}")
 
-            # ── Smart Resume ─────────────────────────────────────
             if stop_after_post_id:
                 new_unprocessed = []
                 for p in posts:
@@ -237,24 +223,17 @@ class ArchiverService:
                     progress_callback(len(all_posts), limit)
                 break
 
-            # ── Filter to unprocessed ────────────────────────────
             already_processed = [p for p in posts if self.db.is_post_processed(str(p.get("id", "")))]
             new_posts = [p for p in posts if not self.db.is_post_processed(str(p.get("id", "")))]
 
             if already_processed:
                 self._log("INFO", f"   ⏭ Already processed in this batch: {len(already_processed)}")
 
-            # Text-only post detection
             text_only = [p for p in new_posts if p.get("type") not in ("photo", "video")]
             if text_only:
                 total_text_posts_found += len(text_only)
                 self._log("INFO", f"   📝 Text-only posts found (will save text, skip media): {len(text_only)}")
-                for tp in text_only:
-                    tpid = str(tp.get("id", "?"))
-                    tptitle = (tp.get("title") or tp.get("caption") or "")[:60]
-                    self._log("INFO", f"      • Post {tpid}: \"{tptitle}...\"" if len(tptitle) >= 60 else f"      • Post {tpid}: \"{tptitle}\"")
 
-            # Content type filtering
             if content_type == "video":
                 filtered_out = [p for p in new_posts if p.get("type") != "video"]
                 new_posts = [p for p in new_posts if p.get("type") == "video"]
@@ -303,7 +282,12 @@ class ArchiverService:
     # ═══════════════════════════════════════════════════════════════
 
     def save_post_text(self, post: Dict, post_id: str) -> bool:
-        """Extract and save text content from a post."""
+        """Extract and save text content from a post. Skips if already saved."""
+        c = self.db.conn.cursor()
+        c.execute("SELECT 1 FROM post_text WHERE post_id = ?", (post_id,))
+        if c.fetchone():
+            return False
+
         title = body = caption = tags = ""
         post_type = post.get("type", "unknown")
 
@@ -336,8 +320,8 @@ class ArchiverService:
                 if tags:
                     f.write(f"TAGS:\n{tags}\n")
 
-            caption_preview = caption[:60] if caption else (title[:60] if title else "no text")
-            self._log("INFO", f"   💾 Text saved: {text_file.name} — \"{caption_preview}...\"" if len(caption_preview) >= 60 else f"   💾 Text saved: {text_file.name} — \"{caption_preview}\"")
+            preview = caption[:60] if caption else (title[:60] if title else body[:60] if body else "no text")
+            self._log("INFO", f"   💾 Text saved: {text_file.name} — \"{preview}{'...' if len(str(preview)) >= 60 else ''}\"")
             return True
         except Exception as e:
             self._log("ERROR", f"   ❌ Error saving text: {e}")
@@ -348,10 +332,11 @@ class ArchiverService:
     # ═══════════════════════════════════════════════════════════════
 
     def extract_media(self, post: Dict) -> Tuple[List[str], List[str]]:
-        """Extract image and video URLs from a post."""
+        """Extract image and video URLs from a post. Handles all post types."""
         images, videos = [], []
+        post_type = post.get("type", "unknown")
 
-        # Photos array
+        # Method 1: Standard photo array (photo posts)
         if isinstance(post.get("photos"), list):
             for photo in post["photos"]:
                 if isinstance(photo, dict):
@@ -369,8 +354,8 @@ class ArchiverService:
                                 images.append(s["url"])
                                 break
 
-        # Video posts
-        if post.get("type") == "video":
+        # Method 2: Video posts
+        if post_type == "video":
             video_url = post.get("video_url")
             if video_url:
                 videos.append(video_url)
@@ -383,29 +368,68 @@ class ArchiverService:
                             if "tumblr.com" in m:
                                 videos.append(m)
 
-        # Inline images in caption/body
-        caption = post.get("caption", "") or post.get("body", "")
-        if caption:
-            for pat in [
-                r'<img[^>]+src=["\']([^"\']+)["\']',
-                r'src=["\']([^"\']+\.(?:jpg|jpeg|png|gif|webp)[^"\']*)["\']',
-            ]:
-                for m in re.findall(pat, caption, re.IGNORECASE):
-                    if "media.tumblr.com" in m:
-                        images.append(m)
+        # Method 3: Collect ALL HTML content from the post
+        all_html = ""
+        for field in ["body", "caption", "description", "text", "answer", "question"]:
+            content = post.get(field, "")
+            if content:
+                all_html += content + " "
 
-        # Deduplicate
-        images = list(dict.fromkeys(images))
-        videos = list(dict.fromkeys(videos))
+        # Method 4: Check trail/reblog data for embedded media
+        trail = post.get("trail", [])
+        if isinstance(trail, list):
+            for t in trail:
+                if isinstance(t, dict):
+                    for field in ["body", "caption", "content"]:
+                        content = t.get(field, "")
+                        if content:
+                            all_html += content + " "
 
-        return images, videos
+        # Extract images from all collected HTML
+        img_patterns = [
+            r'<img[^>]+src=["\']([^"\']+)["\']',
+            r'src=["\']([^"\']+\.(?:jpg|jpeg|png|gif|webp)[^"\']*)["\']',
+            r'data-orig-src=["\']([^"\']+)["\']',
+            r'data-src=["\']([^"\']+)["\']',
+            r'<figure[^>]+data-orig-src=["\']([^"\']+)["\']',
+            r'background-image:\s*url\(["\']?([^"\')\s]+)["\']?\)',
+        ]
+        for pat in img_patterns:
+            for m in re.findall(pat, all_html, re.IGNORECASE):
+                if "media.tumblr.com" in m or "static.tumblr.com" in m:
+                    images.append(m)
+
+        # Extract videos from all collected HTML
+        vid_patterns = [
+            r'<source[^>]+src=["\']([^"\']+\.mp4[^"\']*)["\']',
+            r'<video[^>]+src=["\']([^"\']+\.mp4[^"\']*)["\']',
+            r'src=["\']([^"\']+\.mp4[^"\']*)["\']',
+            r'https://va\.media\.tumblr\.com/[^"\'<>\s]+\.mp4',
+        ]
+        for pat in vid_patterns:
+            for m in re.findall(pat, all_html, re.IGNORECASE):
+                if ".mp4" in m.lower() and "tumblr.com" in m:
+                    videos.append(m)
+
+        # Deduplicate while preserving order
+        seen_i, seen_v = set(), set()
+        unique_images, unique_videos = [], []
+        for url in images:
+            if url not in seen_i:
+                seen_i.add(url)
+                unique_images.append(url)
+        for url in videos:
+            if url not in seen_v:
+                seen_v.add(url)
+                unique_videos.append(url)
+
+        return unique_images, unique_videos
 
     # ═══════════════════════════════════════════════════════════════
     # DOWNLOAD IMAGE
     # ═══════════════════════════════════════════════════════════════
 
     def download_image(self, img_url: str, post_id: str, img_number: int = 1, post_url: str = None) -> Optional[dict]:
-        """Download a single image with dedup and validation."""
         filename_short = Path(urlparse(img_url).path).name or img_url[-40:]
 
         if self.db.is_image_downloaded(img_url):
@@ -472,7 +496,6 @@ class ArchiverService:
     # ═══════════════════════════════════════════════════════════════
 
     def download_video(self, vid_url: str, post_id: str, vid_number: int = 1, post_url: str = None) -> Optional[dict]:
-        """Download a single video (streamed to disk)."""
         filename_short = Path(urlparse(vid_url).path).name or vid_url[-40:]
 
         if self.db.is_video_downloaded(vid_url):
@@ -532,7 +555,6 @@ class ArchiverService:
     def download_media_parallel(
         self, image_urls, video_urls, post_id, parallel_count=4, stop_flag=None, post_url=None
     ) -> Tuple[int, int]:
-        """Download multiple files in parallel."""
         tasks = [(url, "image", i + 1) for i, url in enumerate(image_urls)]
         tasks += [(url, "video", j + 1) for j, url in enumerate(video_urls)]
 
@@ -579,7 +601,6 @@ class ArchiverService:
     # ═══════════════════════════════════════════════════════════════
 
     def process_post(self, post: Dict, post_id: str, parallel_count: int = 1, stop_flag=None) -> Tuple[int, int]:
-        """Process a single post: save text, extract & download media."""
         post_type = post.get("type", "unknown")
         post_url = post.get("post_url", f"https://{self.blog_name}.tumblr.com/post/{post_id}")
         note_count = post.get("note_count", 0)
@@ -595,12 +616,10 @@ class ArchiverService:
         if tags_list:
             self._log("INFO", f"      Tags: {', '.join(tags_list[:10])}")
 
-        # Save text first
         text_saved = self.save_post_text(post, post_id)
         if text_saved:
             self._text_saved += 1
 
-        # Extract media
         image_urls, video_urls = self.extract_media(post)
 
         if not image_urls and not video_urls:
@@ -646,7 +665,6 @@ class ArchiverService:
         return img_dl, vid_dl
 
     def process_specific_post(self, post_id: str) -> Tuple[int, int]:
-        """Download a single post by ID."""
         if not self.is_ready:
             return 0, 0
         self._log("INFO", f"Fetching specific post: {post_id}")
@@ -667,7 +685,6 @@ class ArchiverService:
     # ═══════════════════════════════════════════════════════════════
 
     def rebuild_database(self, progress_callback=None, stop_flag=None):
-        """Rebuild database from files on disk."""
         self._log("INFO", f"{'='*60}")
         self._log("INFO", "🔨 REBUILDING DATABASE FROM DISK")
         self._log("INFO", f"{'='*60}")

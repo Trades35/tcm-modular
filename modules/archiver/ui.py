@@ -1,11 +1,12 @@
 """
-Archiver UI — download controls, blog profiles, statistics, and log panel.
+Archiver UI — container with sub-module tabs.
+Controls panel on the left, QTabWidget on the right.
+Sub-modules register tabs via add_sub_tab().
 """
 
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QThread, Signal
-from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -16,11 +17,10 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
-    QPlainTextEdit,
-    QProgressBar,
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -32,7 +32,7 @@ from .worker import ArchiverWorker
 
 
 class ArchiverWidget(QWidget):
-    """Archiver tab for downloading Tumblr blog content."""
+    """Archiver container — hosts sub-module tabs."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -41,19 +41,31 @@ class ArchiverWidget(QWidget):
         self._schedule_timer = None
         self._scheduled = False
         self._stop_after_post_id = None
+        self._sub_tabs = []
 
-        # Keep app config for profiles, switch to blog config during downloads
         self.cfg.set_app_config_dir()
 
         self._setup_ui()
         self._load_profiles()
+        self._load_sub_modules()
 
     def _setup_ui(self):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
 
-        # ── Left Panel: Controls ─────────────────────────────────
+        left = self._build_controls_panel()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(left)
+        scroll.setStyleSheet("QScrollArea { border: none; }")
+        layout.addWidget(scroll, stretch=0)
+
+        self.tab_widget = QTabWidget()
+        self.tab_widget.setDocumentMode(True)
+        layout.addWidget(self.tab_widget, stretch=1)
+
+    def _build_controls_panel(self) -> QWidget:
         left = QWidget()
         left.setMaximumWidth(340)
         left_layout = QVBoxLayout(left)
@@ -63,12 +75,10 @@ class ArchiverWidget(QWidget):
         # Blog profile
         profile_group = QGroupBox("Blog Profile")
         profile_layout = QFormLayout(profile_group)
-
         self.profile_combo = QComboBox()
         self.profile_combo.setMinimumWidth(180)
         self.profile_combo.currentTextChanged.connect(self._on_profile_changed)
         profile_layout.addRow("Blog:", self.profile_combo)
-
         profile_btns = QHBoxLayout()
         add_btn = QPushButton("+ Add")
         add_btn.clicked.connect(self._add_profile)
@@ -77,7 +87,6 @@ class ArchiverWidget(QWidget):
         remove_btn.clicked.connect(self._remove_profile)
         profile_btns.addWidget(remove_btn)
         profile_layout.addRow("", profile_btns)
-
         left_layout.addWidget(profile_group)
 
         # Output directory
@@ -98,23 +107,19 @@ class ArchiverWidget(QWidget):
         # Download settings
         dl_group = QGroupBox("Download Settings")
         dl_layout = QFormLayout(dl_group)
-
         self.limit_spin = QSpinBox()
         self.limit_spin.setRange(1, 999999)
         self.limit_spin.setValue(self.cfg.archiver_settings.get("default_limit", 1000))
         self.limit_spin.setSingleStep(100)
         dl_layout.addRow("Post limit:", self.limit_spin)
-
         self.batch_spin = QSpinBox()
         self.batch_spin.setRange(1, 20)
         self.batch_spin.setValue(self.cfg.archiver_settings.get("default_batch_size", 20))
         dl_layout.addRow("Batch size:", self.batch_spin)
-
         self.parallel_spin = QSpinBox()
         self.parallel_spin.setRange(1, 8)
         self.parallel_spin.setValue(self.cfg.archiver_settings.get("parallel_downloads", 4))
         dl_layout.addRow("Parallel:", self.parallel_spin)
-
         self.type_combo = QComboBox()
         self.type_combo.addItem("All types", "all")
         self.type_combo.addItem("Photos only", "photo")
@@ -125,7 +130,6 @@ class ArchiverWidget(QWidget):
                 self.type_combo.setCurrentIndex(i)
                 break
         dl_layout.addRow("Content:", self.type_combo)
-
         left_layout.addWidget(dl_group)
 
         # Schedule
@@ -141,110 +145,95 @@ class ArchiverWidget(QWidget):
         self.interval_spin.setValue(60)
         self.interval_spin.setEnabled(False)
         self.schedule_cb.toggled.connect(self.interval_spin.setEnabled)
+        self.interval_spin.valueChanged.connect(self._on_interval_changed)
         interval_row.addWidget(self.interval_spin)
         sched_layout.addLayout(interval_row)
+        self.countdown_label = QLabel("")
+        self.countdown_label.setStyleSheet("color: #f9e2af; font-size: 12px;")
+        self.countdown_label.setVisible(False)
+        sched_layout.addWidget(self.countdown_label)
         left_layout.addWidget(sched_group)
 
         # Action buttons
         actions_group = QGroupBox("Actions")
         actions_layout = QVBoxLayout(actions_group)
-
         self.start_btn = QPushButton("▶  Start Download")
         self.start_btn.setObjectName("primaryButton")
         self.start_btn.clicked.connect(self._on_start)
         actions_layout.addWidget(self.start_btn)
-
         self.stop_btn = QPushButton("⏹  Stop")
         self.stop_btn.setObjectName("dangerButton")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self._on_stop)
         actions_layout.addWidget(self.stop_btn)
-
         self.single_post_btn = QPushButton("📌  Download Post(s) by ID...")
         self.single_post_btn.clicked.connect(self._on_single_post)
         actions_layout.addWidget(self.single_post_btn)
-
         left_layout.addWidget(actions_group)
 
         # Tools
         tools_group = QGroupBox("Tools")
         tools_layout = QVBoxLayout(tools_group)
-
         self.status_btn = QPushButton("📊  View Database Status")
         self.status_btn.clicked.connect(self._on_status)
         tools_layout.addWidget(self.status_btn)
-
         self.rebuild_btn = QPushButton("🔨  Rebuild Database")
         self.rebuild_btn.clicked.connect(self._on_rebuild)
         tools_layout.addWidget(self.rebuild_btn)
-
         left_layout.addWidget(tools_group)
         left_layout.addStretch()
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(left)
-        scroll.setStyleSheet("QScrollArea { border: none; }")
-        layout.addWidget(scroll, stretch=0)
-
-        # ── Right Panel: Stats + Log ─────────────────────────────
-        right_panel = QVBoxLayout()
-        right_panel.setSpacing(8)
-
-        # Stats
-        stats_group = QGroupBox("Statistics")
-        stats_layout = QFormLayout(stats_group)
-
-        self.post_progress_bar = QProgressBar()
-        self.post_progress_bar.setFormat("Ready")
-        stats_layout.addRow(self.post_progress_bar)
-
-        self.stat_labels = {}
-        for key, display in [
-            ("posts_processed", "Posts processed:"),
-            ("text_saved", "Text files saved:"),
-            ("images_downloaded", "Images downloaded:"),
-            ("images_skipped", "Images skipped:"),
-            ("videos_downloaded", "Videos downloaded:"),
-            ("errors", "Errors:"),
-        ]:
-            label = QLabel("0")
-            label.setStyleSheet("font-weight: bold;")
-            stats_layout.addRow(QLabel(display), label)
-            self.stat_labels[key] = label
-
-        right_panel.addWidget(stats_group)
-
-        # Log
-        log_group = QGroupBox("Log")
-        log_layout = QVBoxLayout(log_group)
-
-        self.log_edit = QPlainTextEdit()
-        self.log_edit.setReadOnly(True)
-        self.log_edit.setMaximumBlockCount(5000)
-        log_layout.addWidget(self.log_edit)
-
-        right_panel.addWidget(log_group, stretch=1)
-
-        layout.addLayout(right_panel, stretch=1)
+        return left
 
     # ═══════════════════════════════════════════════════════════════
-    # LOG HELPERS
+    # SUB-MODULE REGISTRATION
     # ═══════════════════════════════════════════════════════════════
 
-    def _append_log(self, level: str, message: str):
-        colors = {
-            "INFO": QColor("#a6e3a1"),
-            "WARNING": QColor("#f9e2af"),
-            "ERROR": QColor("#f38ba8"),
-        }
-        color = colors.get(level, QColor("#cdd6f4"))
-        fmt = QTextCharFormat()
-        fmt.setForeground(color)
-        cursor = self.log_edit.textCursor()
-        cursor.movePosition(QTextCursor.End)
-        cursor.insertText(f"[{level:7s}] {message}\n", fmt)
-        self.log_edit.ensureCursorVisible()
+    def add_sub_tab(self, name: str, widget: QWidget, label: str, position: int = 99):
+        self._sub_tabs.append((position, name, widget, label))
+        self._sub_tabs.sort(key=lambda x: x[0])
+        self.tab_widget.clear()
+        for pos, name, w, lbl in self._sub_tabs:
+            self.tab_widget.addTab(w, lbl)
+
+    def _load_sub_modules(self):
+        import importlib
+        import pkgutil
+
+        submodules_path = Path(__file__).parent / "submodules"
+        if not submodules_path.exists():
+            return
+
+        for module_info in pkgutil.iter_modules([str(submodules_path)]):
+            try:
+                mod = importlib.import_module(
+                    f"modules.archiver.submodules.{module_info.name}"
+                )
+                if hasattr(mod, "register"):
+                    widget = mod.register(self)
+                    if widget and hasattr(widget, "set_archiver"):
+                        widget.set_archiver(self)
+            except Exception as e:
+                print(f"Failed to load sub-module {module_info.name}: {e}")
+
+    # ═══════════════════════════════════════════════════════════════
+    # PUBLIC API FOR SUB-MODULES
+    # ═══════════════════════════════════════════════════════════════
+
+    def get_current_blog(self) -> str:
+        return self.profile_combo.currentText()
+
+    def get_output_dir(self) -> str:
+        name = self.profile_combo.currentText()
+        profile = self.cfg.get_profile(name)
+        if profile:
+            return profile.get("output_dir", "")
+        return ""
+
+    def log_to_all(self, level: str, message: str):
+        for _, _, widget, _ in self._sub_tabs:
+            if hasattr(widget, "append_log"):
+                widget.append_log(level, message)
 
     # ═══════════════════════════════════════════════════════════════
     # PROFILE MANAGEMENT
@@ -267,6 +256,9 @@ class ArchiverWidget(QWidget):
             self.output_label.setText(profile.get("output_dir", "Not set"))
         else:
             self.output_label.setText("Not set")
+        for _, _, widget, _ in self._sub_tabs:
+            if hasattr(widget, "on_profile_changed"):
+                widget.on_profile_changed(name)
 
     def _update_output_label(self):
         name = self.profile_combo.currentText()
@@ -280,11 +272,9 @@ class ArchiverWidget(QWidget):
         if not ok or not name.strip():
             return
         name = name.strip()
-
         directory = QFileDialog.getExistingDirectory(self, "Select Output Directory", ".")
         if not directory:
             return
-
         self.cfg.add_profile(name, directory)
         self._load_profiles()
         self.profile_combo.setCurrentText(name)
@@ -314,21 +304,13 @@ class ArchiverWidget(QWidget):
                     self.cfg.save()
                     self.output_label.setText(directory)
 
-    def _get_output_dir(self) -> str:
-        name = self.profile_combo.currentText()
-        profile = self.cfg.get_profile(name)
-        if profile:
-            return profile.get("output_dir", "")
-        return ""
-
     # ═══════════════════════════════════════════════════════════════
     # ACTIONS
     # ═══════════════════════════════════════════════════════════════
 
     def _on_start(self):
         blog = self.profile_combo.currentText()
-        output_dir = self._get_output_dir()
-
+        output_dir = self.get_output_dir()
         if not blog:
             QMessageBox.warning(self, "Missing Blog", "Add a blog profile first.")
             return
@@ -336,7 +318,6 @@ class ArchiverWidget(QWidget):
             QMessageBox.warning(self, "Missing Output", "Select an output directory.")
             return
 
-        # Save archiver settings
         archiver_settings = {
             "default_limit": self.limit_spin.value(),
             "default_batch_size": self.batch_spin.value(),
@@ -347,8 +328,6 @@ class ArchiverWidget(QWidget):
         self.cfg.save()
 
         self._set_running(True)
-        self.log_edit.clear()
-        self._reset_stats()
 
         self.worker = ArchiverWorker(
             blog_name=blog,
@@ -358,7 +337,7 @@ class ArchiverWidget(QWidget):
             batch_size=self.batch_spin.value(),
             parallel_count=self.parallel_spin.value(),
         )
-        self.worker.log_message.connect(self._append_log)
+        self.worker.log_message.connect(self.log_to_all)
         self.worker.stats_updated.connect(self._update_stats)
         self.worker.progress_range.connect(self._on_fetch_progress)
         self.worker.post_progress.connect(self._on_post_progress)
@@ -369,7 +348,7 @@ class ArchiverWidget(QWidget):
     def _on_stop(self):
         if self.worker and self.worker.isRunning():
             self.worker.stop()
-            self._append_log("INFO", "Stopping after current post...")
+            self.log_to_all("INFO", "Stopping after current post...")
 
     def _on_single_post(self):
         from PySide6.QtWidgets import QInputDialog
@@ -378,20 +357,16 @@ class ArchiverWidget(QWidget):
         )
         if not ok or not post_id.strip():
             return
-
         blog = self.profile_combo.currentText()
-        output_dir = self._get_output_dir()
+        output_dir = self.get_output_dir()
         if not blog or not output_dir:
             QMessageBox.warning(self, "Missing Info", "Set up a blog profile first.")
             return
-
         ids = [pid.strip() for pid in post_id.replace(",", " ").split() if pid.strip()]
         if not ids:
             return
 
         self._set_running(True)
-        self.log_edit.clear()
-        self._reset_stats()
 
         from .service import ArchiverService
 
@@ -412,6 +387,7 @@ class ArchiverWidget(QWidget):
                 try:
                     service = ArchiverService(blog_name=self.blog_name, output_dir=self.output_dir)
                     service.reset_counters()
+                    service._log_callback = lambda level, msg: self.log_message.emit(level, msg)
                     for pid in self.post_ids:
                         if self._stop:
                             break
@@ -427,28 +403,24 @@ class ArchiverWidget(QWidget):
                 self._stop = True
 
         self.worker = SinglePostWorker(blog, output_dir, ids)
-        self.worker.log_message.connect(self._append_log)
+        self.worker.log_message.connect(self.log_to_all)
         self.worker.stats_updated.connect(self._update_stats)
         self.worker.all_complete.connect(self._on_download_done)
         self.worker.error_occurred.connect(self._on_error)
         self.worker.start()
 
     def _on_status(self):
-        name = self.profile_combo.currentText()
-        output_dir = self._get_output_dir()
+        output_dir = self.get_output_dir()
         if not output_dir:
             QMessageBox.warning(self, "No Profile", "Select a blog profile first.")
             return
-
         db_path = Path(output_dir) / "downloads.db"
         if not db_path.exists():
             QMessageBox.information(self, "No Data", "No database found. Run a download first.")
             return
-
         db = Database(db_path)
         status = db.get_status()
         db.close()
-
         total_bytes = status.get("img_bytes", 0) + status.get("vid_bytes", 0)
         lines = [
             "📊 DATABASE STATUS",
@@ -461,15 +433,14 @@ class ArchiverWidget(QWidget):
             f"Total size: {total_bytes/1024/1024:.1f} MB",
             f"Failed: {status.get('failed_count', 0)}",
         ]
-        QMessageBox.information(self, f"Status — {name}", "\n".join(lines))
+        QMessageBox.information(self, f"Status — {self.profile_combo.currentText()}", "\n".join(lines))
 
     def _on_rebuild(self):
         name = self.profile_combo.currentText()
-        output_dir = self._get_output_dir()
+        output_dir = self.get_output_dir()
         if not name or not output_dir:
             QMessageBox.warning(self, "Missing Info", "Set up a blog profile first.")
             return
-
         reply = QMessageBox.question(
             self, "Rebuild Database",
             "This will recreate the database from files on disk.\nContinue?",
@@ -477,11 +448,8 @@ class ArchiverWidget(QWidget):
         )
         if reply != QMessageBox.Yes:
             return
-
         self._set_running(True)
-        self.log_edit.clear()
-        self._append_log("INFO", "Rebuilding database...")
-        self.post_progress_bar.setFormat("Rebuilding...")
+        self.log_to_all("INFO", "Rebuilding database...")
 
         from .service import ArchiverService
 
@@ -500,6 +468,7 @@ class ArchiverWidget(QWidget):
             def run(self):
                 try:
                     service = ArchiverService(blog_name=self.blog_name, output_dir=self.output_dir)
+                    service._log_callback = lambda level, msg: self.log_message.emit(level, msg)
                     service.rebuild_database(
                         progress_callback=lambda cur, tot: self.progress_update.emit(cur, tot),
                         stop_flag=lambda: self._stop,
@@ -513,51 +482,53 @@ class ArchiverWidget(QWidget):
                 self._stop = True
 
         self.worker = RebuildWorker(name, output_dir)
-        self.worker.log_message.connect(self._append_log)
-        self.worker.progress_update.connect(lambda cur, tot: self.post_progress_bar.setValue(cur))
-        self.worker.rebuild_complete.connect(self._on_rebuild_done)
+        self.worker.log_message.connect(self.log_to_all)
+        self.worker.progress_update.connect(self._on_rebuild_progress)
+        self.worker.rebuild_complete.connect(self._on_rebuild_finished)
         self.worker.error_occurred.connect(self._on_error)
         self.worker.start()
-
-    def _on_rebuild_done(self):
-        self._set_running(False)
-        self._append_log("INFO", "Database rebuild complete.")
-        self.post_progress_bar.setFormat("Ready")
 
     # ═══════════════════════════════════════════════════════════════
     # STATS & PROGRESS
     # ═══════════════════════════════════════════════════════════════
 
-    def _reset_stats(self):
-        self.post_progress_bar.setMaximum(1)
-        self.post_progress_bar.setValue(0)
-        self.post_progress_bar.setFormat("Starting...")
-        for label in self.stat_labels.values():
-            label.setText("0")
-
     def _update_stats(self, stats: dict):
-        for key, label in self.stat_labels.items():
-            label.setText(str(stats.get(key, 0)))
+        for _, _, widget, _ in self._sub_tabs:
+            if hasattr(widget, "update_stats"):
+                widget.update_stats(stats)
 
     def _on_fetch_progress(self, current: int, total: int):
-        self.post_progress_bar.setMaximum(max(total, 1))
-        self.post_progress_bar.setValue(current)
-        self.post_progress_bar.setFormat(f"Fetching: {current}/{total} posts (%p%)")
+        for _, _, widget, _ in self._sub_tabs:
+            if hasattr(widget, "set_fetch_progress"):
+                widget.set_fetch_progress(current, total)
 
     def _on_post_progress(self, current: int, total: int):
-        self.post_progress_bar.setMaximum(max(total, 1))
-        self.post_progress_bar.setValue(current)
-        self.post_progress_bar.setFormat(f"Post {current}/{total} (%p%)")
+        for _, _, widget, _ in self._sub_tabs:
+            if hasattr(widget, "set_post_progress"):
+                widget.set_post_progress(current, total)
+
+    def _on_rebuild_progress(self, current: int, total: int):
+        """Update progress during database rebuild."""
+        for _, _, widget, _ in self._sub_tabs:
+            if hasattr(widget, "set_fetch_progress"):
+                widget.set_fetch_progress(current, total)
+
+    def _on_rebuild_finished(self):
+        """Called when rebuild completes."""
+        self._set_running(False)
+        self.log_to_all("INFO", "Database rebuild complete.")
 
     def _on_download_done(self):
         self._set_running(False)
-        self.post_progress_bar.setFormat("Complete")
-        self._append_log("INFO", "✅ Download finished.")
+        self.log_to_all("INFO", "✅ Download finished.")
         emit("archiver.download_complete", {"blog": self.profile_combo.currentText()})
+        for _, _, widget, _ in self._sub_tabs:
+            if hasattr(widget, "refresh"):
+                widget.refresh()
 
     def _on_error(self, message: str):
         self._set_running(False)
-        self._append_log("ERROR", message)
+        self.log_to_all("ERROR", message)
         QMessageBox.critical(self, "Error", message)
 
     # ═══════════════════════════════════════════════════════════════
@@ -576,19 +547,46 @@ class ArchiverWidget(QWidget):
         self._schedule_timer.timeout.connect(self._scheduled_run)
         self._schedule_timer.start(interval_ms)
         self._scheduled = True
-        self._append_log("INFO", f"Scheduled every {self.interval_spin.value()} minutes")
+        self._countdown_seconds = self.interval_spin.value() * 60
+        self.countdown_label.setVisible(True)
+        self._update_countdown()
+        self._countdown_ticker = QTimer(self)
+        self._countdown_ticker.timeout.connect(self._tick_countdown)
+        self._countdown_ticker.start(1000)
+        self.log_to_all("INFO", f"Scheduled every {self.interval_spin.value()} minutes")
 
     def _stop_schedule(self):
         if self._schedule_timer:
             self._schedule_timer.stop()
             self._schedule_timer = None
+        if hasattr(self, '_countdown_ticker') and self._countdown_ticker:
+            self._countdown_ticker.stop()
         self._scheduled = False
-        self._append_log("INFO", "Schedule stopped")
+        self.countdown_label.setVisible(False)
+        self.log_to_all("INFO", "Schedule stopped")
+
+    def _on_interval_changed(self, value: int):
+        if self._scheduled:
+            self._stop_schedule()
+            self._start_schedule()
 
     def _scheduled_run(self):
         if self.worker and self.worker.isRunning():
             return
         self._on_start()
+        self._countdown_seconds = self.interval_spin.value() * 60
+        self._update_countdown()
+
+    def _tick_countdown(self):
+        self._countdown_seconds -= 1
+        if self._countdown_seconds <= 0:
+            self._countdown_seconds = self.interval_spin.value() * 60
+        self._update_countdown()
+
+    def _update_countdown(self):
+        mins = self._countdown_seconds // 60
+        secs = self._countdown_seconds % 60
+        self.countdown_label.setText(f"Next run in: {mins:02d}m {secs:02d}s")
 
     # ═══════════════════════════════════════════════════════════════
     # UI STATE
