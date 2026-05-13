@@ -38,7 +38,8 @@ class GalleryWidget(QWidget):
         super().__init__(parent)
         self._images_dir = None
         self._archiver = None
-        self._db = None
+        self._db_path = None
+        self._text_dir = None
         self._files = []
         self._current_file = None
         self._setup_ui()
@@ -48,7 +49,6 @@ class GalleryWidget(QWidget):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(8)
 
-        # ── Controls bar ────────────────────────────────────────
         controls = QHBoxLayout()
         self.dir_label = QLabel("No profile selected")
         self.dir_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
@@ -62,10 +62,8 @@ class GalleryWidget(QWidget):
         controls.addWidget(refresh_btn)
         layout.addLayout(controls)
 
-        # ── Splitter: list | details ────────────────────────────
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        # Left: file list
         self.file_list = QListWidget()
         self.file_list.setIconSize(QSize(THUMB_SIZE, THUMB_SIZE))
         self.file_list.setStyleSheet("QListWidget { background-color: #1e1e2e; border: none; }")
@@ -75,7 +73,6 @@ class GalleryWidget(QWidget):
         self.file_list.customContextMenuRequested.connect(self._on_context_menu)
         splitter.addWidget(self.file_list)
 
-        # Right: preview + info
         right_panel = QVBoxLayout()
         right_panel.setSpacing(8)
 
@@ -87,32 +84,25 @@ class GalleryWidget(QWidget):
         )
         right_panel.addWidget(self.preview_label, stretch=1)
 
-        # Quick action buttons
         actions_row = QHBoxLayout()
         actions_row.setSpacing(8)
-
         self.view_btn = QPushButton("🖼️ View")
         self.view_btn.clicked.connect(self._view_current)
         actions_row.addWidget(self.view_btn)
-
         self.folder_btn = QPushButton("📁 Folder")
         self.folder_btn.clicked.connect(self._open_current_folder)
         actions_row.addWidget(self.folder_btn)
-
         self.text_btn = QPushButton("📝 Text")
         self.text_btn.clicked.connect(self._open_current_text)
         actions_row.addWidget(self.text_btn)
-
         self.copy_btn = QPushButton("📋 Copy Path")
         self.copy_btn.clicked.connect(self._copy_current_path)
         actions_row.addWidget(self.copy_btn)
-
         right_panel.addLayout(actions_row)
 
-        # Info text
         self.info_edit = QTextEdit()
         self.info_edit.setReadOnly(True)
-        self.info_edit.setMaximumHeight(200)
+        self.info_edit.setMaximumHeight(250)
         self.info_edit.setStyleSheet("""
             QTextEdit {
                 background-color: #181825;
@@ -127,10 +117,8 @@ class GalleryWidget(QWidget):
         right_widget = QWidget()
         right_widget.setLayout(right_panel)
         splitter.addWidget(right_widget)
-
         splitter.setSizes([250, 550])
         layout.addWidget(splitter, stretch=1)
-
         self._set_buttons_enabled(False)
 
     # ═══════════════════════════════════════════════════════════════
@@ -145,7 +133,8 @@ class GalleryWidget(QWidget):
             output_dir = self._archiver.get_output_dir()
             if output_dir:
                 self._images_dir = Path(output_dir) / "images"
-                self._db = Path(output_dir) / "downloads.db"
+                self._db_path = Path(output_dir) / "downloads.db"
+                self._text_dir = Path(output_dir) / "text"
                 self.dir_label.setText(str(self._images_dir))
                 self.refresh()
 
@@ -191,16 +180,13 @@ class GalleryWidget(QWidget):
         if not current:
             self._set_buttons_enabled(False)
             return
-
         filepath = current.data(Qt.ItemDataRole.UserRole)
         if not filepath or not os.path.exists(filepath):
             self._set_buttons_enabled(False)
             return
-
         self._current_file = filepath
         self._set_buttons_enabled(True)
 
-        # ── Preview ─────────────────────────────────────────────
         try:
             img = Image.open(filepath)
             img.thumbnail((500, 400), Image.LANCZOS)
@@ -213,7 +199,6 @@ class GalleryWidget(QWidget):
                 "background-color: #11111b; border-radius: 6px; color: #f38ba8; font-size: 14px;"
             )
 
-        # ── Build info ──────────────────────────────────────────
         post_id = os.path.basename(filepath).split("_")[0]
         lines = self._build_info_lines(filepath, post_id)
         self.info_edit.setText("\n".join(lines))
@@ -239,66 +224,158 @@ class GalleryWidget(QWidget):
         lines.append(f"📐 Dimensions: {dims}")
         lines.append(f"💾 Size: {size_str}")
 
-        # Database lookup
-        if self._db and self._db.exists():
+        # ── Database ────────────────────────────────────────────
+        db_url = ""
+        db_tags = ""
+        db_title = ""
+        db_caption = ""
+        db_downloaded = ""
+        db_posted = ""
+
+        if self._db_path and self._db_path.exists():
             import sqlite3
             try:
-                conn = sqlite3.connect(str(self._db))
+                conn = sqlite3.connect(str(self._db_path))
                 conn.row_factory = sqlite3.Row
                 c = conn.cursor()
 
                 c.execute(
-                    "SELECT downloaded_at, image_url FROM downloaded_images "
+                    "SELECT downloaded_at FROM downloaded_images "
                     "WHERE filename = ? AND success = 1",
                     (os.path.basename(filepath),),
                 )
                 row = c.fetchone()
                 if row:
-                    lines.append(f"📥 Downloaded: {row['downloaded_at']}")
+                    db_downloaded = row["downloaded_at"]
 
                 c.execute(
-                    "SELECT title, caption, tags, post_url, saved_at FROM post_text "
+                    "SELECT title, caption, tags, post_url FROM post_text "
                     "WHERE post_id = ?",
                     (post_id,),
                 )
                 text_row = c.fetchone()
                 if text_row:
-                    lines.append(f"🔗 URL: {text_row['post_url']}")
-                    if text_row["tags"]:
-                        lines.append(f"🏷 Tags: {text_row['tags']}")
-                    lines.append("")
-                    lines.append("📝 Content:")
-                    if text_row["title"]:
-                        lines.append(f"   Title: {text_row['title']}")
-                    if text_row["caption"]:
-                        caption_clean = text_row["caption"][:400]
-                        lines.append(f"   {caption_clean}")
+                    db_url = text_row["post_url"] or ""
+                    db_tags = text_row["tags"] or ""
+                    db_title = text_row["title"] or ""
+                    db_caption = text_row["caption"] or ""
+
+                c.execute(
+                    "SELECT post_date FROM processed_posts WHERE post_id = ?",
+                    (post_id,),
+                )
+                proc_row = c.fetchone()
+                if proc_row and proc_row["post_date"]:
+                    db_posted = proc_row["post_date"]
+
+                # Check for reposts (same hash, different post)
+                c.execute(
+                    "SELECT content_hash FROM downloaded_images WHERE filename = ?",
+                    (os.path.basename(filepath),),
+                )
+                hash_row = c.fetchone()
+                if hash_row and hash_row["content_hash"]:
+                    c.execute(
+                        "SELECT post_id, filename FROM downloaded_images "
+                        "WHERE content_hash = ? AND filename != ?",
+                        (hash_row["content_hash"], os.path.basename(filepath)),
+                    )
+                    dupes = c.fetchall()
+                    if dupes:
+                        lines.append("")
+                        lines.append("🔄 Same image also posted as:")
+                        for d in dupes[:10]:
+                            lines.append(f"   Post {d['post_id']} → {d['filename']}")
+                        if len(dupes) > 10:
+                            lines.append(f"   ... and {len(dupes) - 10} more")
 
                 conn.close()
-            except Exception as e:
-                lines.append(f"⚠️ DB error: {e}")
-
-        # Text file fallback for URL/Type
-        text_dir = Path(filepath).parent.parent / "text"
-        text_file = text_dir / f"{post_id}.txt"
-        if text_file.exists():
-            try:
-                with open(text_file, "r", encoding="utf-8") as f:
-                    text_content = f.read()
-                for line in text_content.split("\n"):
-                    if line.startswith("URL:") and "🔗" not in "\n".join(lines):
-                        lines.insert(5, f"🔗 {line.strip()}")
-                    if line.startswith("Type:"):
-                        lines.insert(5, f"📋 {line.strip()}")
-                    if line.startswith("TAGS:") and "🏷" not in "\n".join(lines):
-                        lines.insert(6, f"🏷 {line.strip()}")
             except Exception:
                 pass
+
+        # ── Text file fallback ──────────────────────────────────
+        txt_url = ""
+        txt_type = ""
+        txt_tags = ""
+        txt_title = ""
+        txt_body = ""
+        txt_posted = ""
+
+        text_file = self._text_dir / f"{post_id}.txt" if self._text_dir else None
+        if text_file and text_file.exists():
+            try:
+                with open(text_file, "r", encoding="utf-8") as f:
+                    content = f.read()
+
+                for line in content.split("\n"):
+                    line = line.strip()
+                    if line.startswith("URL:") and not txt_url:
+                        txt_url = line[4:].strip()
+                    elif line.startswith("Type:") and not txt_type:
+                        txt_type = line[5:].strip()
+                    elif line.startswith("TAGS:") and not txt_tags:
+                        txt_tags = line[6:].strip()
+                    elif line.startswith("Posted:") and not txt_posted:
+                        txt_posted = line[7:].strip()
+
+                title_match = content.split("TITLE:\n")
+                if len(title_match) > 1:
+                    txt_title = title_match[1].split("\n\n")[0].strip()
+
+                caption_match = content.split("CAPTION:\n")
+                if len(caption_match) > 1:
+                    caption_end = caption_match[1].split("\n\n")[0]
+                    if caption_end.strip():
+                        db_caption = caption_end.strip()
+
+                body_match = content.split("BODY:\n")
+                if len(body_match) > 1:
+                    body_end = body_match[1].split("\n\n")[0]
+                    txt_body = body_end.strip()
+
+            except Exception:
+                pass
+
+        # ── Assemble ────────────────────────────────────────────
+        posted = db_posted or txt_posted
+        if posted:
+            lines.append(f"📅 Posted: {posted}")
+        if db_downloaded:
+            lines.append(f"📥 Downloaded: {db_downloaded}")
+
+        url = db_url or txt_url
+        if url:
+            lines.append(f"🔗 URL: {url}")
+        if txt_type:
+            lines.append(f"📋 Type: {txt_type}")
+
+        tags = db_tags or txt_tags
+        if tags:
+            lines.append(f"🏷 Tags: {tags}")
+
+        title = db_title or txt_title
+        if title:
+            lines.append(f"📌 Title: {title}")
+
+        if db_caption:
+            clean = db_caption[:600]
+            if len(db_caption) > 600:
+                clean += "..."
+            lines.append("")
+            lines.append("📝 Caption:")
+            lines.append(f"   {clean}")
+        elif txt_body:
+            clean = txt_body[:600]
+            if len(txt_body) > 600:
+                clean += "..."
+            lines.append("")
+            lines.append("📝 Body:")
+            lines.append(f"   {clean}")
 
         return lines
 
     # ═══════════════════════════════════════════════════════════════
-    # BUTTON ACTIONS
+    # BUTTONS
     # ═══════════════════════════════════════════════════════════════
 
     def _view_current(self):
@@ -312,8 +389,8 @@ class GalleryWidget(QWidget):
     def _open_current_text(self):
         if self._current_file:
             post_id = os.path.basename(self._current_file).split("_")[0]
-            text_file = Path(self._current_file).parent.parent / "text" / f"{post_id}.txt"
-            if text_file.exists():
+            text_file = self._text_dir / f"{post_id}.txt" if self._text_dir else None
+            if text_file and text_file.exists():
                 self._open_system(str(text_file))
 
     def _copy_current_path(self):
@@ -351,8 +428,8 @@ class GalleryWidget(QWidget):
         menu.addAction("🖼️ View Full Size", lambda: self._open_system(filepath))
         menu.addAction("📁 Open Containing Folder", lambda: self._open_system(str(Path(filepath).parent)))
         post_id = os.path.basename(filepath).split("_")[0]
-        text_file = Path(filepath).parent.parent / "text" / f"{post_id}.txt"
-        if text_file.exists():
+        text_file = self._text_dir / f"{post_id}.txt" if self._text_dir else None
+        if text_file and text_file.exists():
             menu.addAction("📝 View Linked Text", lambda: self._open_system(str(text_file)))
         menu.addSeparator()
         menu.addAction("📋 Copy File Path", lambda: QApplication.clipboard().setText(filepath))
