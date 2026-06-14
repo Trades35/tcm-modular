@@ -26,8 +26,8 @@ from PySide6.QtWidgets import (
 )
 
 from core.config import get_config
-from core.database import Database
 from core.events import emit
+from .database import ArchiverDatabase
 from .worker import ArchiverWorker
 
 
@@ -47,6 +47,7 @@ class ArchiverWidget(QWidget):
 
         self._setup_ui()
         self._load_profiles()
+        self._restore_last_profile()
         self._load_sub_modules()
 
     def _setup_ui(self):
@@ -55,9 +56,12 @@ class ArchiverWidget(QWidget):
         layout.setSpacing(8)
 
         left = self._build_controls_panel()
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         scroll.setWidget(left)
+        scroll.setMinimumWidth(100)
         scroll.setStyleSheet("QScrollArea { border: none; }")
         layout.addWidget(scroll, stretch=0)
 
@@ -67,7 +71,6 @@ class ArchiverWidget(QWidget):
 
     def _build_controls_panel(self) -> QWidget:
         left = QWidget()
-        left.setMaximumWidth(340)
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(8)
@@ -186,6 +189,27 @@ class ArchiverWidget(QWidget):
         return left
 
     # ═══════════════════════════════════════════════════════════════
+    # PROFILE PERSISTENCE
+    # ═══════════════════════════════════════════════════════════════
+
+    def _restore_last_profile(self):
+        """Restore the last used profile from global config."""
+        last_profile = self.cfg._data.get("archiver_last_profile", "")
+        if last_profile:
+            index = self.profile_combo.findText(last_profile)
+            if index >= 0:
+                self.profile_combo.blockSignals(True)
+                self.profile_combo.setCurrentIndex(index)
+                self.profile_combo.blockSignals(False)
+                self._update_output_label()
+
+    def _save_last_profile(self, profile_name: str):
+        """Save the currently selected profile to global config."""
+        if profile_name:
+            self.cfg._data["archiver_last_profile"] = profile_name
+            self.cfg.save()
+
+    # ═══════════════════════════════════════════════════════════════
     # SUB-MODULE REGISTRATION
     # ═══════════════════════════════════════════════════════════════
 
@@ -243,7 +267,9 @@ class ArchiverWidget(QWidget):
         self.profile_combo.blockSignals(True)
         self.profile_combo.clear()
         for p in self.cfg.profiles:
-            self.profile_combo.addItem(p.get("name", ""))
+            name = p.get("name", "")
+            if name:
+                self.profile_combo.addItem(name)
         self.profile_combo.blockSignals(False)
         if self.profile_combo.count() == 0:
             self.output_label.setText("No profiles — add one below")
@@ -251,6 +277,7 @@ class ArchiverWidget(QWidget):
             self._update_output_label()
 
     def _on_profile_changed(self, name: str):
+        self._save_last_profile(name)
         profile = self.cfg.get_profile(name)
         if profile:
             self.output_label.setText(profile.get("output_dir", "Not set"))
@@ -418,7 +445,7 @@ class ArchiverWidget(QWidget):
         if not db_path.exists():
             QMessageBox.information(self, "No Data", "No database found. Run a download first.")
             return
-        db = Database(db_path)
+        db = ArchiverDatabase(db_path)
         status = db.get_status()
         db.close()
         total_bytes = status.get("img_bytes", 0) + status.get("vid_bytes", 0)
@@ -508,13 +535,11 @@ class ArchiverWidget(QWidget):
                 widget.set_post_progress(current, total)
 
     def _on_rebuild_progress(self, current: int, total: int):
-        """Update progress during database rebuild."""
         for _, _, widget, _ in self._sub_tabs:
             if hasattr(widget, "set_fetch_progress"):
                 widget.set_fetch_progress(current, total)
 
     def _on_rebuild_finished(self):
-        """Called when rebuild completes."""
         self._set_running(False)
         self.log_to_all("INFO", "Database rebuild complete.")
 
@@ -606,3 +631,4 @@ class ArchiverWidget(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._load_profiles()
+        self._restore_last_profile()

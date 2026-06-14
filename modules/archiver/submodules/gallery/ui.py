@@ -102,7 +102,7 @@ class GalleryWidget(QWidget):
 
         self.info_edit = QTextEdit()
         self.info_edit.setReadOnly(True)
-        self.info_edit.setMaximumHeight(250)
+        self.info_edit.setMaximumHeight(280)
         self.info_edit.setStyleSheet("""
             QTextEdit {
                 background-color: #181825;
@@ -220,7 +220,7 @@ class GalleryWidget(QWidget):
             dims = "unknown"
 
         lines.append(f"📄 Post ID: {post_id}")
-        lines.append(f"📁 File: {os.path.basename(filepath)}")
+        lines.append(f"📁 Our file: {os.path.basename(filepath)}")
         lines.append(f"📐 Dimensions: {dims}")
         lines.append(f"💾 Size: {size_str}")
 
@@ -231,6 +231,7 @@ class GalleryWidget(QWidget):
         db_caption = ""
         db_downloaded = ""
         db_posted = ""
+        original_name = ""
 
         if self._db_path and self._db_path.exists():
             import sqlite3
@@ -240,13 +241,14 @@ class GalleryWidget(QWidget):
                 c = conn.cursor()
 
                 c.execute(
-                    "SELECT downloaded_at FROM downloaded_images "
+                    "SELECT downloaded_at, original_filename FROM downloaded_images "
                     "WHERE filename = ? AND success = 1",
                     (os.path.basename(filepath),),
                 )
                 row = c.fetchone()
                 if row:
                     db_downloaded = row["downloaded_at"]
+                    original_name = row["original_filename"] or ""
 
                 c.execute(
                     "SELECT title, caption, tags, post_url FROM post_text "
@@ -268,7 +270,7 @@ class GalleryWidget(QWidget):
                 if proc_row and proc_row["post_date"]:
                     db_posted = proc_row["post_date"]
 
-                # Check for reposts (same hash, different post)
+                # Check for reposts
                 c.execute(
                     "SELECT content_hash FROM downloaded_images WHERE filename = ?",
                     (os.path.basename(filepath),),
@@ -292,6 +294,10 @@ class GalleryWidget(QWidget):
                 conn.close()
             except Exception:
                 pass
+
+        # ── Original filename ───────────────────────────────────
+        if original_name:
+            lines.insert(2, f"📁 Original: {original_name}")
 
         # ── Text file fallback ──────────────────────────────────
         txt_url = ""

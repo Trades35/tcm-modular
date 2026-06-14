@@ -16,6 +16,8 @@ from PySide6.QtWidgets import (
     QGridLayout,
 )
 
+from modules.archiver.database import ArchiverDatabase
+
 
 CARD_STYLE = """
     QWidget#statCard {
@@ -66,6 +68,7 @@ class StatsWidget(QWidget):
         super().__init__(parent)
         self._output_dir = None
         self._archiver = None
+        self._current_blog = None
         self._setup_ui()
 
     def _setup_ui(self):
@@ -126,15 +129,24 @@ class StatsWidget(QWidget):
     def on_profile_changed(self, name: str):
         if self._archiver:
             self._output_dir = self._archiver.get_output_dir()
+            self._current_blog = name
             self.blog_label.setText(f"📊 {name}")
             self.refresh()
 
     def refresh(self):
+        """Clear and rebuild the stats display."""
+        # Clear existing widgets completely
         while self.content_layout.count():
             item = self.content_layout.takeAt(0)
             if item.widget():
-                item.widget().hide()
                 item.widget().deleteLater()
+            elif item.layout():
+                # Clear nested layouts
+                while item.layout().count():
+                    sub_item = item.layout().takeAt(0)
+                    if sub_item.widget():
+                        sub_item.widget().deleteLater()
+                item.layout().deleteLater()
 
         if not self._output_dir:
             self._show_empty("Select a blog profile to view stats")
@@ -145,8 +157,7 @@ class StatsWidget(QWidget):
             self._show_empty("No database found. Run a download first.")
             return
 
-        from core.database import Database
-        db = Database(db_path)
+        db = ArchiverDatabase(db_path)
         status = db.get_status()
 
         # ── Overview ─────────────────────────────────────────────
@@ -220,11 +231,15 @@ class StatsWidget(QWidget):
 
         db.close()
 
+        # Add stretch to push everything to the top
+        self.content_layout.addStretch()
+
     def _show_empty(self, message: str):
         empty = QLabel(message)
         empty.setStyleSheet("color: #6c7086; font-size: 15px; padding: 40px;")
         empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.content_layout.addWidget(empty)
+        self.content_layout.addStretch()
 
     def _section_label(self, text: str) -> QLabel:
         label = QLabel(text.upper())

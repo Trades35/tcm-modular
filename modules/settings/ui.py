@@ -41,7 +41,6 @@ class SettingsWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # Scrollable container
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setStyleSheet("QScrollArea { border: none; }")
@@ -57,31 +56,26 @@ class SettingsWidget(QWidget):
         tumblr_layout = QFormLayout(tumblr_group)
         tumblr_layout.setSpacing(6)
 
-        # Consumer Key
         self.consumer_key_input = QLineEdit()
         self.consumer_key_input.setPlaceholderText("Consumer Key from api.tumblr.com")
         self.consumer_key_input.setEchoMode(QLineEdit.EchoMode.Password)
         tumblr_layout.addRow("Consumer Key:", self._build_key_row(self.consumer_key_input))
 
-        # Consumer Secret
         self.consumer_secret_input = QLineEdit()
         self.consumer_secret_input.setPlaceholderText("Consumer Secret")
         self.consumer_secret_input.setEchoMode(QLineEdit.EchoMode.Password)
         tumblr_layout.addRow("Consumer Secret:", self._build_key_row(self.consumer_secret_input))
 
-        # OAuth Token
         self.oauth_token_input = QLineEdit()
         self.oauth_token_input.setPlaceholderText("OAuth Token")
         self.oauth_token_input.setEchoMode(QLineEdit.EchoMode.Password)
         tumblr_layout.addRow("OAuth Token:", self._build_key_row(self.oauth_token_input))
 
-        # OAuth Secret
         self.oauth_secret_input = QLineEdit()
         self.oauth_secret_input.setPlaceholderText("OAuth Secret")
         self.oauth_secret_input.setEchoMode(QLineEdit.EchoMode.Password)
         tumblr_layout.addRow("OAuth Secret:", self._build_key_row(self.oauth_secret_input))
 
-        # Test + Save buttons
         tumblr_actions = QHBoxLayout()
         self.tumblr_test_btn = QPushButton("🔌 Test Connection")
         self.tumblr_test_btn.clicked.connect(self._on_test_tumblr)
@@ -121,7 +115,6 @@ class SettingsWidget(QWidget):
         paths_layout = QFormLayout(paths_group)
         paths_layout.setSpacing(6)
 
-        # Queue folder
         queue_row = QHBoxLayout()
         self.queue_path_input = QLineEdit()
         self.queue_path_input.setPlaceholderText("Queue folder for uploads...")
@@ -132,7 +125,6 @@ class SettingsWidget(QWidget):
         queue_row.addWidget(queue_browse_btn)
         paths_layout.addRow("Queue Folder:", queue_row)
 
-        # Uploaded folder
         uploaded_row = QHBoxLayout()
         self.uploaded_path_input = QLineEdit()
         self.uploaded_path_input.setPlaceholderText("Uploaded folder (completed)...")
@@ -157,6 +149,7 @@ class SettingsWidget(QWidget):
         model_layout.addWidget(QLabel("Model:"))
         self.model_combo = QComboBox()
         self.model_combo.addItems([
+            "gemini-2.5-flash",
             "gemini-2.0-flash",
             "gemini-1.5-flash",
             "gemini-1.5-pro",
@@ -193,7 +186,6 @@ class SettingsWidget(QWidget):
         layout.addWidget(scroll)
 
     def _build_key_row(self, input_widget: QLineEdit) -> QWidget:
-        """Build a row with a show/hide toggle for password fields."""
         row = QWidget()
         row_layout = QHBoxLayout(row)
         row_layout.setContentsMargins(0, 0, 0, 0)
@@ -219,7 +211,6 @@ class SettingsWidget(QWidget):
         return row
 
     def _browse_queue(self):
-        """Browse for queue folder."""
         directory = QFileDialog.getExistingDirectory(
             self, "Select Queue Folder", self.queue_path_input.text() or "."
         )
@@ -227,19 +218,13 @@ class SettingsWidget(QWidget):
             self.queue_path_input.setText(directory)
 
     def _browse_uploaded(self):
-        """Browse for uploaded folder."""
         directory = QFileDialog.getExistingDirectory(
             self, "Select Uploaded Folder", self.uploaded_path_input.text() or "."
         )
         if directory:
             self.uploaded_path_input.setText(directory)
 
-    # ═══════════════════════════════════════════════════════════════
-    # LOAD / SAVE
-    # ═══════════════════════════════════════════════════════════════
-
     def _load_current_settings(self):
-        """Populate fields from current config."""
         self.consumer_key_input.setText(self.cfg.tumblr_consumer_key)
         self.consumer_secret_input.setText(self.cfg.tumblr_consumer_secret)
         self.oauth_token_input.setText(self.cfg.tumblr_oauth_token)
@@ -258,7 +243,6 @@ class SettingsWidget(QWidget):
         self.prompt_edit.setPlainText(self.cfg.ai_prompt)
 
     def _on_save_all(self):
-        """Save all settings."""
         SettingsService.save_tumblr_keys(
             self.consumer_key_input.text().strip(),
             self.consumer_secret_input.text().strip(),
@@ -283,12 +267,7 @@ class SettingsWidget(QWidget):
 
         QMessageBox.information(self, "Settings Saved", "All settings have been saved.")
 
-    # ═══════════════════════════════════════════════════════════════
-    # VALIDATION
-    # ═══════════════════════════════════════════════════════════════
-
     def _on_test_tumblr(self):
-        """Test Tumblr API credentials."""
         consumer_key = self.consumer_key_input.text().strip()
         consumer_secret = self.consumer_secret_input.text().strip()
         oauth_token = self.oauth_token_input.text().strip()
@@ -309,7 +288,6 @@ class SettingsWidget(QWidget):
         self.worker.start()
 
     def _on_test_gemini(self):
-        """Test Google Gemini API key."""
         api_key = self.gemini_key_input.text().strip()
 
         if not api_key:
@@ -327,7 +305,6 @@ class SettingsWidget(QWidget):
         self.worker.start()
 
     def _on_tumblr_result(self, service_name: str, success: bool, message: str):
-        """Handle Tumblr validation result."""
         self.tumblr_test_btn.setEnabled(True)
         if success:
             self.tumblr_status.setText(f"✅ {message}")
@@ -337,7 +314,6 @@ class SettingsWidget(QWidget):
             self.tumblr_status.setStyleSheet("color: #f38ba8; font-size: 12px;")
 
     def _on_gemini_result(self, service_name: str, success: bool, message: str):
-        """Handle Gemini validation result."""
         self.gemini_test_btn.setEnabled(True)
         if success:
             self.gemini_status.setText(f"✅ {message}")
@@ -347,12 +323,10 @@ class SettingsWidget(QWidget):
             self.gemini_status.setStyleSheet("color: #f38ba8; font-size: 12px;")
 
     def _on_worker_error(self, message: str):
-        """Handle worker errors."""
         self.tumblr_test_btn.setEnabled(True)
         self.gemini_test_btn.setEnabled(True)
         QMessageBox.critical(self, "Error", f"An error occurred:\n\n{message}")
 
     def showEvent(self, event):
-        """Reload settings when tab becomes visible."""
         super().showEvent(event)
         self._load_current_settings()

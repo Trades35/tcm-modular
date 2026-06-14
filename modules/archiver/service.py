@@ -17,7 +17,7 @@ import pytumblr
 import requests
 
 from core.config import get_config
-from core.database import Database
+from .database import ArchiverDatabase
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 class ArchiverService:
     """Downloads and archives media from Tumblr blogs using API v2."""
 
-    def __init__(self, blog_name: str, output_dir: str, db: Optional[Database] = None):
+    def __init__(self, blog_name: str, output_dir: str, db: Optional[ArchiverDatabase] = None):
         self.blog_name = blog_name
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -37,8 +37,7 @@ class ArchiverService:
         self.videos_dir.mkdir(exist_ok=True)
         self.text_dir.mkdir(exist_ok=True)
 
-        self.db = db or Database(self.output_dir / "downloads.db")
-        self.db.init_tables()
+        self.db = db or ArchiverDatabase(self.output_dir / "downloads.db")
 
         self.cfg = get_config()
         self.cfg.set_blog_config_dir(str(self.output_dir))
@@ -222,7 +221,6 @@ class ArchiverService:
     # ═══════════════════════════════════════════════════════════════
 
     def save_post_text(self, post: Dict, post_id: str) -> bool:
-        """Extract and save text content. Skips if no content or already saved."""
         c = self.db.conn.cursor()
         c.execute("SELECT 1 FROM post_text WHERE post_id = ?", (post_id,))
         if c.fetchone():
@@ -278,7 +276,6 @@ class ArchiverService:
 
     def extract_media(self, post: Dict) -> Tuple[List[str], List[str]]:
         images, videos = [], []
-        post_type = post.get("type", "unknown")
 
         if isinstance(post.get("photos"), list):
             for photo in post["photos"]:
@@ -296,7 +293,7 @@ class ArchiverService:
                                 images.append(s["url"])
                                 break
 
-        if post_type == "video":
+        if post.get("type") == "video":
             video_url = post.get("video_url")
             if video_url:
                 videos.append(video_url)
@@ -350,22 +347,31 @@ class ArchiverService:
     # ═══════════════════════════════════════════════════════════════
 
     def download_image(self, img_url: str, post_id: str, img_number: int = 1, post_url: str = None) -> Optional[dict]:
+        original_filename = Path(urlparse(img_url).path).name or img_url[-40:]
+
         if self.db.is_image_downloaded(img_url):
+            self._log("INFO", f"      ⏭ Image #{img_number}: already downloaded — {original_filename}")
             self._images_skipped += 1
             return None
 
+        self._log("INFO", f"      📥 Downloading image #{img_number}: {original_filename}")
+
         response = self._request_with_retry(img_url, timeout=30)
         if response is None or response.status_code != 200:
+            self._log("ERROR", f"      ❌ Image #{img_number}: HTTP {getattr(response, 'status_code', 'N/A')} — {original_filename}")
             self.db.record_failed_download(post_id, img_url, "HTTP error", "image")
             self._errors += 1
             return None
 
         content = response.content
         if len(content) < 100:
+            self._log("WARNING", f"      ⚠ Image #{img_number}: too small ({len(content)} bytes) — {original_filename}")
             return None
 
         content_hash = self._hash_bytes(content)
-        if self.db.is_duplicate_by_hash(content_hash, "image"):
+        existing = self.db.is_duplicate_by_hash(content_hash, "image")
+        if existing:
+            self._log("INFO", f"      ⏭ Image #{img_number}: duplicate of {existing} — {original_filename}")
             self._images_skipped += 1
             return None
 
@@ -382,12 +388,17 @@ class ArchiverService:
 
         is_valid, width, height = self._validate_image(filepath)
         if not is_valid:
+            self._log("WARNING", f"      ⚠ Image #{img_number}: validation failed — {original_filename}")
             filepath.unlink()
             self._errors += 1
             return None
 
-        self.db.record_download(post_id, img_url, filename, len(content), content_hash, "image", width, height, post_url=post_url)
-        self._log("INFO", f"      ✅ Image #{img_number}: {filename} ({len(content)/1024:.1f} KB, {width}x{height})")
+        self.db.record_download(
+            post_id, img_url, filename, len(content), content_hash,
+            "image", width, height, post_url=post_url,
+            original_filename=original_filename,
+        )
+        self._log("INFO", f"      ✅ Image #{img_number}: {filename} ({len(content)/1024:.1f} KB, {width}x{height}) — orig: {original_filename}")
         self._images_downloaded += 1
         return {"post_id": post_id, "url": img_url, "filename": filename, "size": len(content), "type": "image"}
 
@@ -396,13 +407,19 @@ class ArchiverService:
     # ═══════════════════════════════════════════════════════════════
 
     def download_video(self, vid_url: str, post_id: str, vid_number: int = 1, post_url: str = None) -> Optional[dict]:
+        original_filename = Path(urlparse(vid_url).path).name or vid_url[-40:]
+
         if self.db.is_video_downloaded(vid_url):
+            self._log("INFO", f"      ⏭ Video #{vid_number}: already downloaded — {original_filename}")
             self._videos_skipped += 1
             return None
+
+        self._log("INFO", f"      📥 Downloading video #{vid_number}: {original_filename}")
 
         clean_url = vid_url.split("?")[0] if "?" in vid_url else vid_url
         response = self._request_with_retry(clean_url, timeout=120, stream=True)
         if response is None or response.status_code != 200:
+            self._log("ERROR", f"      ❌ Video #{vid_number}: HTTP error — {original_filename}")
             self._errors += 1
             return None
 
@@ -421,18 +438,23 @@ class ArchiverService:
                     file_size += len(chunk)
 
         if file_size < 1000:
+            self._log("WARNING", f"      ⚠ Video #{vid_number}: too small ({file_size} bytes) — {original_filename}")
             filepath.unlink()
             self._errors += 1
             return None
 
         content_hash = self._hash_file(filepath)
         if self.db.is_duplicate_by_hash(content_hash, "video"):
+            self._log("INFO", f"      ⏭ Video #{vid_number}: duplicate hash — {original_filename}")
             filepath.unlink()
             self._videos_skipped += 1
             return None
 
-        self.db.record_download(post_id, vid_url, filename, file_size, content_hash, "video", post_url=post_url)
-        self._log("INFO", f"      ✅ Video #{vid_number}: {filename} ({file_size/1024/1024:.1f} MB)")
+        self.db.record_download(
+            post_id, vid_url, filename, file_size, content_hash,
+            "video", post_url=post_url, original_filename=original_filename,
+        )
+        self._log("INFO", f"      ✅ Video #{vid_number}: {filename} ({file_size/1024/1024:.1f} MB) — orig: {original_filename}")
         self._videos_downloaded += 1
         return {"post_id": post_id, "url": vid_url, "filename": filename, "size": file_size, "type": "video"}
 

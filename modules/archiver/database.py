@@ -1,6 +1,6 @@
 """
-SQLite database layer — extracted from SmartTumblrDownloader.
-Each instance manages its own connection (created per thread).
+Archiver database — SQLite tables for downloaded images, videos, and posts.
+Self-contained, no core dependencies.
 """
 
 import logging
@@ -11,12 +11,13 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 
-class Database:
-    """Manages the SQLite database for the downloader."""
+class ArchiverDatabase:
+    """Manages the SQLite database for the Archiver module."""
 
     def __init__(self, db_path: Path):
         self.db_path = db_path
         self._conn: Optional[sqlite3.Connection] = None
+        self._init_tables()
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -33,7 +34,7 @@ class Database:
             self._conn.close()
             self._conn = None
 
-    def init_tables(self):
+    def _init_tables(self):
         c = self.conn.cursor()
 
         c.execute("""
@@ -43,6 +44,7 @@ class Database:
                 image_url TEXT NOT NULL UNIQUE,
                 content_hash TEXT,
                 filename TEXT NOT NULL,
+                original_filename TEXT,
                 downloaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 file_size INTEGER,
                 width INTEGER,
@@ -59,6 +61,7 @@ class Database:
                 video_url TEXT NOT NULL UNIQUE,
                 content_hash TEXT,
                 filename TEXT NOT NULL,
+                original_filename TEXT,
                 downloaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 file_size INTEGER,
                 duration INTEGER,
@@ -120,6 +123,7 @@ class Database:
             ("width", "INTEGER"),
             ("height", "INTEGER"),
             ("duplicate_of", "TEXT"),
+            ("original_filename", "TEXT"),
         ]:
             if col not in columns:
                 logger.info(f"Migrating DB: adding downloaded_images.{col}")
@@ -127,9 +131,13 @@ class Database:
 
         cursor.execute("PRAGMA table_info(downloaded_videos)")
         columns = [col[1] for col in cursor.fetchall()]
-        if "duplicate_of" not in columns:
-            logger.info("Migrating DB: adding downloaded_videos.duplicate_of")
-            cursor.execute("ALTER TABLE downloaded_videos ADD COLUMN duplicate_of TEXT")
+        for col in [
+            "duplicate_of",
+            "original_filename",
+        ]:
+            if col not in columns:
+                logger.info(f"Migrating DB: adding downloaded_videos.{col}")
+                cursor.execute(f"ALTER TABLE downloaded_videos ADD COLUMN {col} TEXT")
 
         cursor.execute("PRAGMA table_info(processed_posts)")
         columns = [col[1] for col in cursor.fetchall()]
@@ -187,21 +195,22 @@ class Database:
         file_size: int, content_hash: str, media_type: str = "image",
         width: int = None, height: int = None, duration: int = None,
         post_url: str = None, duplicate_of: str = None,
+        original_filename: str = None,
     ):
         c = self.conn.cursor()
         if media_type == "video":
             c.execute("""
                 INSERT OR REPLACE INTO downloaded_videos
-                (post_id, video_url, content_hash, filename, file_size, duration, success, duplicate_of)
-                VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-            """, (post_id, media_url, content_hash, filename, file_size, duration, duplicate_of))
+                (post_id, video_url, content_hash, filename, original_filename, file_size, duration, success, duplicate_of)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+            """, (post_id, media_url, content_hash, filename, original_filename, file_size, duration, duplicate_of))
             c.execute("INSERT OR REPLACE INTO processed_posts (post_id, has_videos) VALUES (?, 1)", (post_id,))
         else:
             c.execute("""
                 INSERT OR REPLACE INTO downloaded_images
-                (post_id, image_url, content_hash, filename, file_size, width, height, success, duplicate_of)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
-            """, (post_id, media_url, content_hash, filename, file_size, width, height, duplicate_of))
+                (post_id, image_url, content_hash, filename, original_filename, file_size, width, height, success, duplicate_of)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+            """, (post_id, media_url, content_hash, filename, original_filename, file_size, width, height, duplicate_of))
             c.execute("INSERT OR REPLACE INTO processed_posts (post_id, has_images) VALUES (?, 1)", (post_id,))
         self.conn.commit()
 
@@ -242,19 +251,6 @@ class Database:
             VALUES (?, ?, ?, ?, ?, ?, ?)
         """, (post_id, title, body, caption, tags, post_url, post_date))
         self.conn.commit()
-
-    def get_duplicate_info(self, filename: str) -> Optional[str]:
-        """Return duplicate_of info for a given filename."""
-        c = self.conn.cursor()
-        c.execute("SELECT duplicate_of FROM downloaded_images WHERE filename = ?", (filename,))
-        row = c.fetchone()
-        if row and row["duplicate_of"]:
-            return row["duplicate_of"]
-        c.execute("SELECT duplicate_of FROM downloaded_videos WHERE filename = ?", (filename,))
-        row = c.fetchone()
-        if row and row["duplicate_of"]:
-            return row["duplicate_of"]
-        return None
 
     def get_status(self) -> dict:
         c = self.conn.cursor()
