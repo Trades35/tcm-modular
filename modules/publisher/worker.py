@@ -35,19 +35,22 @@ class PublisherWorker(QThread):
         self._state = "queue"
         self._caption = None
         self._items = None
+        self._use_npf = False
 
     def set_scan(self):
         self._mode = "scan"
 
-    def set_upload_all(self, state: str = "queue", caption: str = None):
+    def set_upload_all(self, state: str = "queue", caption: str = None, use_npf: bool = False):
         self._mode = "upload_all"
         self._state = state
         self._caption = caption
+        self._use_npf = use_npf
 
-    def set_upload_selected(self, items: list, state: str = "queue"):
+    def set_upload_selected(self, items: list, state: str = "queue", use_npf: bool = False):
         self._mode = "upload_selected"
         self._items = items
         self._state = state
+        self._use_npf = use_npf
 
     def run(self):
         try:
@@ -101,6 +104,9 @@ class PublisherWorker(QThread):
         if use_ai:
             service._log("INFO", "🤖 Gemini AI captions enabled — generating per image...")
 
+        if self._use_npf:
+            service._log("INFO", "📦 Using NPF content block format")
+
         rows = service.db.get_queued_files()
         if not rows:
             service._log("INFO", "No queued files to upload.")
@@ -132,14 +138,12 @@ class PublisherWorker(QThread):
                     service._log("INFO", f"  📝 Caption: {img_caption}")
                     self.caption_generated.emit()
 
-            try:
-                service.client.create_photo(
-                    service.blog_name,
-                    state=self._state,
-                    data=str(filepath),
-                    caption=img_caption or "",
-                )
+            if self._use_npf:
+                ok = service._upload_npf(str(filepath), self._state, img_caption or "")
+            else:
+                ok = service._upload_smart(str(filepath), self._state, img_caption or "")
 
+            if ok:
                 dest = service.uploaded_dir / filename
                 shutil.move(str(filepath), str(dest))
                 service.db.mark_uploaded(filename)
@@ -148,9 +152,8 @@ class PublisherWorker(QThread):
                 success += 1
                 self.progress_update.emit(i + 1, total)
                 time.sleep(2)
-
-            except Exception as e:
-                service._log("ERROR", f"  ❌ [error] {filename} — {e}")
+            else:
+                service._log("ERROR", f"  ❌ [error] {filename}")
 
         service._log("INFO", f"✅ Done. {success}/{total} uploaded successfully.")
         self.upload_complete.emit(success)
@@ -165,6 +168,7 @@ class PublisherWorker(QThread):
             items=self._items,
             state=self._state,
             stop_flag=lambda: self._stop_requested,
+            use_npf=self._use_npf,
         )
         self.upload_complete.emit(count)
 

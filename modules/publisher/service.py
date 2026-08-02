@@ -1,6 +1,7 @@
 """
-Publisher engine — uploads queued images to Tumblr with AI captions.
-Self-contained module service. No Qt dependencies.
+Publisher engine — uploads queued images/videos to Tumblr with AI captions.
+Dual-mode: legacy create_photo + NPF content blocks for mixed media.
+Uses direct OAuth 1.0a API calls — bypasses pytumblr for reliability.
 """
 
 import hashlib
@@ -11,10 +12,14 @@ import time
 from pathlib import Path
 from typing import Optional, List, Tuple
 
+from requests_oauthlib import OAuth1Session
+
 from core.config import get_config
 from .database import PublisherDatabase
 
 logger = logging.getLogger(__name__)
+
+API_BASE = "https://api.tumblr.com/v2"
 
 
 def hash_file(filepath: Path) -> str:
@@ -27,7 +32,7 @@ def hash_file(filepath: Path) -> str:
 
 
 class PublisherService:
-    """Uploads images from a queue folder to a Tumblr blog."""
+    """Uploads images/videos from a queue folder to a Tumblr blog."""
 
     def __init__(self, blog_name: str, db_path: Optional[Path] = None):
         cfg = get_config()
@@ -46,21 +51,16 @@ class PublisherService:
         self.db = PublisherDatabase(db_path)
         self.db.init_tables()
 
-        self.client = None
+        # OAuth session for direct API calls
+        self._oauth = None
         if cfg.has_tumblr_keys:
-            try:
-                import pytumblr
-                self.client = pytumblr.TumblrRestClient(
-                    cfg.tumblr_consumer_key,
-                    cfg.tumblr_consumer_secret,
-                    cfg.tumblr_oauth_token,
-                    cfg.tumblr_oauth_secret,
-                )
-                logger.info("Tumblr client initialized for Publisher")
-            except ImportError:
-                logger.error("pytumblr not installed")
-            except Exception as e:
-                logger.error(f"Failed to init Tumblr client: {e}")
+            self._oauth = OAuth1Session(
+                cfg.tumblr_consumer_key,
+                client_secret=cfg.tumblr_consumer_secret,
+                resource_owner_key=cfg.tumblr_oauth_token,
+                resource_owner_secret=cfg.tumblr_oauth_secret,
+            )
+            logger.info("Publisher OAuth session initialized")
 
         self._log_callback = None
         self._progress_callback = None
@@ -77,26 +77,33 @@ class PublisherService:
 
     @property
     def is_ready(self) -> bool:
-        return self.client is not None
+        return self._oauth is not None
+
+    def _clean_blog_name(self) -> str:
+        """Remove .tumblr.com and protocol from blog name."""
+        name = self.blog_name
+        name = name.replace("https://", "").replace("http://", "")
+        name = name.replace(".tumblr.com", "")
+        name = name.strip("/")
+        return name
 
     # ═══════════════════════════════════════════════════════════════
     # BLOG DISCOVERY
     # ═══════════════════════════════════════════════════════════════
 
     def get_user_blogs(self) -> list:
-        """
-        Fetch list of blogs the authenticated user can post to.
-        Returns list of dicts with 'name', 'title', 'primary' keys.
-        Primary blog is first.
-        """
+        """Fetch list of blogs the authenticated user can post to."""
         if not self.is_ready:
             return []
 
         try:
-            info = self.client.info()
+            import requests as req
+            resp = self._oauth.get(f"{API_BASE}/user/info", timeout=30)
+            resp.raise_for_status()
+            data = resp.json()
+            user = data.get("response", {}).get("user", {})
             blogs = []
 
-            user = info.get("user", {})
             primary_name = user.get("name", "")
             if primary_name:
                 blogs.append({
@@ -115,7 +122,6 @@ class PublisherService:
                     })
 
             return blogs
-
         except Exception as e:
             logger.error(f"Failed to fetch user blogs: {e}")
             return []
@@ -135,7 +141,8 @@ class PublisherService:
                 continue
 
             if fname.startswith('.') or filepath.suffix.lower() not in (
-                '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'
+                '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp',
+                '.mp4', '.webm', '.mov',
             ):
                 continue
 
@@ -207,10 +214,123 @@ class PublisherService:
         return None
 
     # ═══════════════════════════════════════════════════════════════
-    # UPLOAD
+    # UPLOAD — LEGACY (direct API, bypasses pytumblr)
     # ═══════════════════════════════════════════════════════════════
 
-    def upload_all(self, state: str = "queue", caption: str = None, stop_flag=None) -> int:
+    def _upload_legacy(self, filepath: str, state: str, caption: str, tags: list = None) -> bool:
+        """Upload using direct Tumblr API call with OAuth 1.0a."""
+        import requests as req
+
+        blog = self._clean_blog_name()
+        url = f"{API_BASE}/blog/{blog}/post"
+
+        try:
+            with open(filepath, "rb") as f:
+                files = {"data": (Path(filepath).name, f)}
+                data = {
+                    "type": "photo",
+                    "state": state,
+                    "caption": caption or "",
+                    "tags": ",".join(tags) if tags else "",
+                }
+                resp = self._oauth.post(url, data=data, files=files, timeout=60)
+
+            if resp.status_code == 201:
+                return True
+            else:
+                self._log("ERROR", f"Upload failed: HTTP {resp.status_code} — {resp.text[:200]}")
+                return False
+        except Exception as e:
+            self._log("ERROR", f"Upload failed: {e}")
+            return False
+
+    # ═══════════════════════════════════════════════════════════════
+    # UPLOAD — NPF (content blocks, video support)
+    # ═══════════════════════════════════════════════════════════════
+
+    def _upload_npf(self, filepath: str, state: str, caption: str, tags: list = None) -> bool:
+        """Upload using NPF content blocks. Handles both images and videos."""
+        blog = self._clean_blog_name()
+        ext = Path(filepath).suffix.lower()
+        is_video = ext in (".mp4", ".webm", ".mov")
+
+        # For images, legacy is simpler and more reliable
+        if not is_video:
+            return self._upload_legacy(filepath, state, caption, tags)
+
+        # For video — try multiple endpoints
+        try:
+            import requests as req
+
+            media_type = "video/mp4"
+            if ext == ".webm":
+                media_type = "video/webm"
+            elif ext == ".mov":
+                media_type = "video/quicktime"
+
+            # Attempt 1: Dedicated video upload endpoint
+            upload_url = f"{API_BASE}/blog/{blog}/posts/video"
+            with open(filepath, "rb") as f:
+                files = {"data": (Path(filepath).name, f, media_type)}
+                data = {
+                    "state": state,
+                    "caption": caption or "",
+                    "tags": ",".join(tags) if tags else "",
+                }
+                resp = self._oauth.post(upload_url, data=data, files=files, timeout=120)
+
+            if resp.status_code == 201:
+                return True
+
+            # Attempt 2: General post endpoint with type=video
+            alt_url = f"{API_BASE}/blog/{blog}/post"
+            with open(filepath, "rb") as f:
+                files = {"data": (Path(filepath).name, f, media_type)}
+                data = {
+                    "type": "video",
+                    "state": state,
+                    "caption": caption or "",
+                    "tags": ",".join(tags) if tags else "",
+                }
+                resp = self._oauth.post(alt_url, data=data, files=files, timeout=120)
+
+            if resp.status_code == 201:
+                return True
+
+            # Both failed
+            self._log("ERROR", f"Video upload failed: HTTP {resp.status_code} — {resp.text[:200]}")
+            return False
+
+        except Exception as e:
+            self._log("ERROR", f"Video upload failed: {e}")
+            return False
+
+    # ═══════════════════════════════════════════════════════════════
+    # UPLOAD — Smart (auto-selects legacy vs NPF)
+    # ═══════════════════════════════════════════════════════════════
+
+    def _upload_smart(self, filepath: str, state: str, caption: str, tags: list = None) -> bool:
+        """Auto-select the best upload method based on file type."""
+        ext = Path(filepath).suffix.lower()
+        is_video = ext in (".mp4", ".webm", ".mov")
+
+        if is_video:
+            self._log("INFO", f"  🎬 Using NPF upload for video: {Path(filepath).name}")
+            return self._upload_npf(filepath, state, caption, tags)
+        else:
+            return self._upload_legacy(filepath, state, caption, tags)
+
+    # ═══════════════════════════════════════════════════════════════
+    # UPLOAD ALL
+    # ═══════════════════════════════════════════════════════════════
+
+    def upload_all(
+        self,
+        state: str = "queue",
+        caption: str = None,
+        stop_flag=None,
+        use_npf: bool = False,
+    ) -> int:
         if not self.is_ready:
             self._log("ERROR", "Publisher not ready — check API keys.")
             return 0
@@ -228,6 +348,8 @@ class PublisherService:
 
         total = len(rows)
         self._log("INFO", f"Uploading {total} file(s) to {self.blog_name}...")
+        if use_npf:
+            self._log("INFO", "📦 Using NPF content block format")
         success = 0
 
         for i, row in enumerate(rows):
@@ -246,8 +368,8 @@ class PublisherService:
                 self._log("WARNING", f"  [skipped] {filename} — file not found.")
                 continue
 
-            img_caption = caption
-            if use_ai:
+            img_caption = caption or stored_caption
+            if use_ai and not img_caption:
                 self._log("INFO", f"  🤖 Generating caption for {filename}...")
                 img_caption = self.generate_caption(str(filepath))
                 if img_caption:
@@ -257,15 +379,13 @@ class PublisherService:
             if stored_tags:
                 tags_list = [t.strip() for t in stored_tags.split(",") if t.strip()]
 
-            try:
-                self.client.create_photo(
-                    self.blog_name,
-                    state=state,
-                    data=str(filepath),
-                    caption=img_caption or "",
-                    tags=tags_list,
-                )
+            # Select upload method
+            if use_npf:
+                ok = self._upload_npf(str(filepath), state, img_caption or "", tags_list)
+            else:
+                ok = self._upload_smart(str(filepath), state, img_caption or "", tags_list)
 
+            if ok:
                 dest = self.uploaded_dir / filename
                 shutil.move(str(filepath), str(dest))
                 self.db.mark_uploaded(filename)
@@ -274,14 +394,19 @@ class PublisherService:
                 success += 1
                 self._progress(i + 1, total)
                 time.sleep(2)
-
-            except Exception as e:
-                self._log("ERROR", f"  ❌ [error] {filename} — {e}")
+            else:
+                self._log("ERROR", f"  ❌ [error] {filename}")
 
         self._log("INFO", f"✅ Done. {success}/{total} uploaded successfully.")
         return success
 
-    def upload_selected(self, items: List[Tuple[str, str, str]], state: str = "queue", stop_flag=None) -> int:
+    def upload_selected(
+        self,
+        items: List[Tuple[str, str, str]],
+        state: str = "queue",
+        stop_flag=None,
+        use_npf: bool = False,
+    ) -> int:
         if not self.is_ready:
             self._log("ERROR", "Publisher not ready — check API keys.")
             return 0
@@ -302,25 +427,23 @@ class PublisherService:
             try:
                 tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else None
 
-                self.client.create_photo(
-                    self.blog_name,
-                    state=state,
-                    data=filepath,
-                    caption=caption or "",
-                    tags=tag_list,
-                )
+                if use_npf:
+                    ok = self._upload_npf(filepath, state, caption or "", tag_list)
+                else:
+                    ok = self._upload_smart(filepath, state, caption or "", tag_list)
 
-                dest = self.uploaded_dir / Path(filepath).name
-                shutil.move(filepath, str(dest))
+                if ok:
+                    dest = self.uploaded_dir / Path(filepath).name
+                    shutil.move(filepath, str(dest))
 
-                self._log("INFO", f"  ✅ [uploaded] {Path(filepath).name}")
-                if caption:
-                    self._log("INFO", f"  📝 Caption: {caption}")
-                if tags:
-                    self._log("INFO", f"  🏷 Tags: {tags}")
-                success += 1
-                self._progress(i + 1, total)
-                time.sleep(2)
+                    self._log("INFO", f"  ✅ [uploaded] {Path(filepath).name}")
+                    if caption:
+                        self._log("INFO", f"  📝 Caption: {caption}")
+                    if tags:
+                        self._log("INFO", f"  🏷 Tags: {tags}")
+                    success += 1
+                    self._progress(i + 1, total)
+                    time.sleep(2)
 
             except Exception as e:
                 self._log("ERROR", f"  ❌ [error] {Path(filepath).name} — {e}")

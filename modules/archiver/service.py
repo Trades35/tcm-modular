@@ -1,9 +1,10 @@
 """
 Archiver service — download engine for Tumblr blogs.
-Uses API v2 with OAuth. Pure logic, no PySide6 dependency.
+Uses API v2 with OAuth.  NPF-first, legacy fallback.
 """
 
 import hashlib
+import json as json_module
 import logging
 import re
 import time
@@ -23,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 
 class ArchiverService:
-    """Downloads and archives media from Tumblr blogs using API v2."""
+    """Downloads and archives media from Tumblr blogs using NPF-first extraction."""
 
     def __init__(self, blog_name: str, output_dir: str, db: Optional[ArchiverDatabase] = None):
         self.blog_name = blog_name
@@ -48,7 +49,7 @@ class ArchiverService:
         self.session = requests.Session()
         self.session.headers.update({
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Accept": "video/mp4,video/webm,image/webp,image/apng,image/*,*/*;q=0.8",
+            "Accept": "video/mp4,video/webm,video/quicktime,image/webp,image/apng,image/*,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
             "Referer": f"https://{self.blog_name}.tumblr.com/",
         })
@@ -114,6 +115,7 @@ class ArchiverService:
     def fetch_posts(
         self, limit=1000, content_type="all", batch_size=20,
         progress_callback=None, stop_flag=None, stop_after_post_id=None,
+        tags=None, date_filter=None,
     ) -> List[Dict]:
         if not self.is_ready:
             self._log("ERROR", "Tumblr client not ready.")
@@ -125,11 +127,31 @@ class ArchiverService:
         first_batch_checked = False
         consecutive_fully_processed = 0
         total_available, batch_num = 0, 0
-        total_text_posts_found = 0
+
+        tag_param = None
+        if tags:
+            tag_list = [t.strip() for t in tags.split(",") if t.strip()]
+            if tag_list:
+                tag_param = tag_list[0]
+
+        before_timestamp = None
+        if date_filter and date_filter.get("from"):
+            from_date = date_filter["from"]
+            if isinstance(from_date, datetime):
+                from_date = from_date.date()
+            from_dt = datetime.combine(from_date, datetime.min.time())
+            before_timestamp = int(from_dt.timestamp())
 
         self._log("INFO", f"{'='*60}")
         self._log("INFO", f"📥 FETCHING POSTS FROM: {self.blog_name}")
         self._log("INFO", f"   limit={limit}, content_type={content_type}, batch_size={batch_size}")
+        if tag_param:
+            self._log("INFO", f"   🏷 Tag filter: {tag_param}")
+        if date_filter:
+            if date_filter.get("from"):
+                self._log("INFO", f"   📅 From: {date_filter['from']}")
+            if date_filter.get("to"):
+                self._log("INFO", f"   📅 To: {date_filter['to']}")
         self._log("INFO", f"   Output: {self.output_dir}")
         db_status = self.db.get_status()
         self._log("INFO", f"   Database: {db_status['total_images']} images, {db_status['total_videos']} videos from {db_status['total_processed']} posts")
@@ -142,7 +164,12 @@ class ArchiverService:
 
             batch_num += 1
             try:
-                kwargs = {"limit": min(batch_size, 20), "offset": offset, "filter": "raw"}
+                kwargs = {"limit": min(batch_size, 20), "offset": offset, "npf": True, "filter": "raw"}
+                if tag_param:
+                    kwargs["tag"] = tag_param
+                if before_timestamp:
+                    kwargs["before"] = before_timestamp
+
                 if content_type == "photo":
                     response = self.tumblr_client.posts(self.blog_name, type="photo", **kwargs)
                 elif content_type == "video":
@@ -166,7 +193,7 @@ class ArchiverService:
             if not first_batch_checked:
                 first_batch_checked = True
                 newest_id = str(posts[0].get("id", ""))
-                if self.db.is_post_processed(newest_id):
+                if not tag_param and not before_timestamp and self.db.is_post_processed(newest_id):
                     self._log("INFO", "✅ Smart Scan: nothing new!")
                     break
                 self._log("INFO", f"🆕 New content! Total available: {total_available}")
@@ -175,6 +202,10 @@ class ArchiverService:
             batch_videos = [p for p in posts if p.get("type") == "video"]
             batch_text = [p for p in posts if p.get("type") not in ("photo", "video")]
             self._log("INFO", f"── Batch {batch_num}: {len(batch_photos)} photos, {len(batch_videos)} videos, {len(batch_text)} text")
+
+            # ── Debug hook: monitor batch ───────────────────────
+            if hasattr(self, '_debug_monitor_batch') and self._debug_monitor_batch:
+                self._debug_monitor_batch(batch_num, len(batch_photos), len(batch_videos), len(batch_text))
 
             if stop_after_post_id:
                 new_unprocessed = []
@@ -187,9 +218,6 @@ class ArchiverService:
                 break
 
             new_posts = [p for p in posts if not self.db.is_post_processed(str(p.get("id", "")))]
-            text_only = [p for p in new_posts if p.get("type") not in ("photo", "video")]
-            if text_only:
-                total_text_posts_found += len(text_only)
 
             if content_type == "video":
                 new_posts = [p for p in new_posts if p.get("type") == "video"]
@@ -202,7 +230,7 @@ class ArchiverService:
                 self._log("INFO", f"   ✅ Added {len(new_posts)} posts (total: {len(all_posts)})")
             else:
                 consecutive_fully_processed += 1
-                if consecutive_fully_processed >= 2:
+                if consecutive_fully_processed >= 2 and not tag_param:
                     self._log("INFO", "🛑 Two fully-processed batches — stopping")
                     break
 
@@ -217,7 +245,7 @@ class ArchiverService:
         return all_posts[:limit]
 
     # ═══════════════════════════════════════════════════════════════
-    # TEXT SAVING
+    # TEXT SAVING  (NPF-first, legacy fallback)
     # ═══════════════════════════════════════════════════════════════
 
     def save_post_text(self, post: Dict, post_id: str) -> bool:
@@ -230,10 +258,22 @@ class ArchiverService:
         post_type = post.get("type", "unknown")
         post_date = post.get("date", "")
 
-        caption = post.get("caption", "")
-        if post_type == "text":
-            title = post.get("title", "")
+        # ── NPF text extraction ──────────────────────────────────
+        content = post.get("content", [])
+        text_parts = []
+        if content:
+            for block in content:
+                if block.get("type") == "text":
+                    t = block.get("text", "")
+                    if t:
+                        text_parts.append(t)
+            if text_parts:
+                body = "\n\n".join(text_parts)
+
+        # ── Legacy fallback ──────────────────────────────────────
+        if not body:
             body = post.get("body", "")
+        caption = post.get("caption", "")
 
         if "tags" in post and isinstance(post["tags"], list):
             tags = ", ".join(post["tags"])
@@ -271,75 +311,159 @@ class ArchiverService:
             return False
 
     # ═══════════════════════════════════════════════════════════════
-    # MEDIA EXTRACTION
+    # MEDIA EXTRACTION  (NPF-first, legacy fallback)
     # ═══════════════════════════════════════════════════════════════
 
     def extract_media(self, post: Dict) -> Tuple[List[str], List[str]]:
         images, videos = [], []
 
-        if isinstance(post.get("photos"), list):
-            for photo in post["photos"]:
-                if isinstance(photo, dict):
-                    orig = photo.get("original_size", {})
-                    if isinstance(orig, dict) and orig.get("url"):
-                        images.append(orig["url"])
-                    elif isinstance(photo.get("alt_sizes"), list):
-                        alts = sorted(
-                            [s for s in photo["alt_sizes"] if isinstance(s, dict)],
-                            key=lambda x: x.get("width", 0) * x.get("height", 0), reverse=True,
-                        )
-                        for s in alts:
-                            if s.get("url"):
-                                images.append(s["url"])
-                                break
+        # ── 1. NPF content blocks ────────────────────────────────
+        content = post.get("content", [])
+        if content:
+            for block in content:
+                btype = block.get("type")
 
-        if post.get("type") == "video":
-            video_url = post.get("video_url")
-            if video_url:
-                videos.append(video_url)
-            player = post.get("player", [])
-            if isinstance(player, list):
-                for p in player:
-                    if isinstance(p, dict) and p.get("embed_code"):
-                        for m in re.findall(r'src=["\']([^"\']+\.mp4[^"\']*)["\']', p["embed_code"], re.IGNORECASE):
-                            if "tumblr.com" in m:
-                                videos.append(m)
+                # --- Image blocks ---
+                if btype == "image":
+                    media = block.get("media", [])
+                    if isinstance(media, list) and media:
+                        url = media[0].get("url", "")
+                        if url and "tumblr.com" in url and url not in images:
+                            images.append(url)
+                    elif isinstance(media, dict):
+                        url = media.get("url", "")
+                        if url and "tumblr.com" in url and url not in images:
+                            images.append(url)
 
-        all_html = ""
-        for field in ["body", "caption", "description", "text", "answer", "question"]:
-            content = post.get(field, "")
-            if content:
-                all_html += content + " "
+                # --- Video blocks ---
+                elif btype == "video":
+                    # 1. Block-level url (native Tumblr video)
+                    video_url = block.get("url", "")
+                    if video_url and "tumblr.com" in video_url and video_url not in videos:
+                        videos.append(video_url)
 
-        trail = post.get("trail", [])
-        if isinstance(trail, list):
-            for t in trail:
-                if isinstance(t, dict):
-                    for field in ["body", "caption", "content"]:
-                        content = t.get(field, "")
-                        if content:
-                            all_html += content + " "
+                    # 2. Nested media.url (dict format)
+                    media = block.get("media", {})
+                    if isinstance(media, dict):
+                        url = media.get("url", "")
+                        if url and "tumblr.com" in url and url not in videos:
+                            videos.append(url)
 
-        for pat in [
-            r'<img[^>]+src=["\']([^"\']+)["\']',
-            r'src=["\']([^"\']+\.(?:jpg|jpeg|png|gif|webp)[^"\']*)["\']',
-            r'data-orig-src=["\']([^"\']+)["\']',
-            r'data-src=["\']([^"\']+)["\']',
-            r'<figure[^>]+data-orig-src=["\']([^"\']+)["\']',
-        ]:
-            for m in re.findall(pat, all_html, re.IGNORECASE):
-                if "media.tumblr.com" in m or "static.tumblr.com" in m:
-                    images.append(m)
+                    # 3. Nested media[0].url (list format)
+                    if isinstance(media, list) and media:
+                        url = media[0].get("url", "")
+                        if url and "tumblr.com" in url and url not in videos:
+                            videos.append(url)
 
-        for pat in [
-            r'<source[^>]+src=["\']([^"\']+\.mp4[^"\']*)["\']',
-            r'<video[^>]+src=["\']([^"\']+\.mp4[^"\']*)["\']',
-            r'https://va\.media\.tumblr\.com/[^"\'<>\s]+\.mp4',
-        ]:
-            for m in re.findall(pat, all_html, re.IGNORECASE):
-                if ".mp4" in m.lower() and "tumblr.com" in m:
-                    videos.append(m)
+                    # 4. Poster thumbnails — save as images
+                    poster = block.get("poster", [])
+                    if isinstance(poster, list):
+                        for p in poster:
+                            poster_url = p.get("url", "")
+                            if poster_url and "tumblr.com" in poster_url and poster_url not in images:
+                                images.append(poster_url)
 
+                    # 5. embed_html fallback (external videos)
+                    if not videos:
+                        embed = block.get("embed_html", "")
+                        if embed:
+                            for m in re.findall(r'src=["\']([^"\']+\.mp4[^"\']*)["\']', embed, re.IGNORECASE):
+                                if "tumblr.com" in m and m not in videos:
+                                    videos.append(m)
+
+        # ── 2. Legacy extraction (fallback for pre-NPF posts) ────
+        if not images and not videos:
+            # Photos array
+            if isinstance(post.get("photos"), list):
+                for photo in post["photos"]:
+                    if isinstance(photo, dict):
+                        orig = photo.get("original_size", {})
+                        if isinstance(orig, dict) and orig.get("url"):
+                            images.append(orig["url"])
+                        elif isinstance(photo.get("alt_sizes"), list):
+                            alts = sorted(
+                                [s for s in photo["alt_sizes"] if isinstance(s, dict)],
+                                key=lambda x: x.get("width", 0) * x.get("height", 0), reverse=True,
+                            )
+                            for s in alts:
+                                if s.get("url"):
+                                    images.append(s["url"])
+                                    break
+
+            # Legacy video fields
+            if post.get("type") == "video":
+                video_url = post.get("video_url")
+                if video_url:
+                    videos.append(video_url)
+                player = post.get("player", [])
+                if isinstance(player, list):
+                    for p in player:
+                        if isinstance(p, dict) and p.get("embed_code"):
+                            for m in re.findall(r'src=["\']([^"\']+\.mp4[^"\']*)["\']', p["embed_code"], re.IGNORECASE):
+                                if "tumblr.com" in m:
+                                    videos.append(m)
+
+            # HTML scan
+            all_html = ""
+            for field in ["body", "caption", "description", "text", "answer", "question"]:
+                content = post.get(field, "")
+                if isinstance(content, list):
+                    content = " ".join(str(c) for c in content)
+                elif not isinstance(content, str):
+                    content = str(content)
+                if content:
+                    all_html += content + " "
+
+            trail = post.get("trail", [])
+            if isinstance(trail, list):
+                for t in trail:
+                    if isinstance(t, dict):
+                        for field in ["body", "caption", "content"]:
+                            content = t.get(field, "")
+                            if isinstance(content, list):
+                                content = " ".join(str(c) for c in content)
+                            elif not isinstance(content, str):
+                                content = str(content)
+                            if content:
+                                all_html += content + " "
+
+            # Images from HTML
+            for pat in [
+                r'<img[^>]+src=["\']([^"\']+)["\']',
+                r'src=["\']([^"\']+\.(?:jpg|jpeg|png|gif|webp)[^"\']*)["\']',
+                r'data-orig-src=["\']([^"\']+)["\']',
+                r'data-src=["\']([^"\']+)["\']',
+                r'<figure[^>]+data-orig-src=["\']([^"\']+)["\']',
+            ]:
+                for m in re.findall(pat, all_html, re.IGNORECASE):
+                    if "media.tumblr.com" in m or "static.tumblr.com" in m:
+                        images.append(m)
+
+            # Videos from HTML
+            for pat in [
+                r'<source[^>]+src=["\']([^"\']+\.mp4[^"\']*)["\']',
+                r'<video[^>]+src=["\']([^"\']+\.mp4[^"\']*)["\']',
+                r'https://va\.media\.tumblr\.com/[^"\'<>\s]+\.mp4',
+                r'https://[^"\'<>\s]*media\.tumblr\.com/[^"\'<>\s]+\.(?:mp4|mov)',
+            ]:
+                for m in re.findall(pat, all_html, re.IGNORECASE):
+                    if "tumblr.com" in m:
+                        videos.append(m)
+
+            # data-npf JSON (last resort)
+            for npf_match in re.findall(r"data-npf='({[^']+})'", all_html):
+                try:
+                    npf_data = json_module.loads(npf_match)
+                    npf_url = npf_data.get("url", "")
+                    media = npf_data.get("media", {})
+                    media_url = media.get("url", "") if isinstance(media, dict) else ""
+                    for url in [npf_url, media_url]:
+                        if url and "tumblr.com" in url and url not in videos:
+                            videos.append(url)
+                except Exception:
+                    pass
+
+        # ── Final dedup ──────────────────────────────────────────
         return list(dict.fromkeys(images)), list(dict.fromkeys(videos))
 
     # ═══════════════════════════════════════════════════════════════
@@ -358,7 +482,7 @@ class ArchiverService:
 
         response = self._request_with_retry(img_url, timeout=30)
         if response is None or response.status_code != 200:
-            self._log("ERROR", f"      ❌ Image #{img_number}: HTTP {getattr(response, 'status_code', 'N/A')} — {original_filename}")
+            self._log("ERROR", f"      ❌ Image #{img_number}: HTTP error — {original_filename}")
             self.db.record_failed_download(post_id, img_url, "HTTP error", "image")
             self._errors += 1
             return None
@@ -398,7 +522,8 @@ class ArchiverService:
             "image", width, height, post_url=post_url,
             original_filename=original_filename,
         )
-        self._log("INFO", f"      ✅ Image #{img_number}: {filename} ({len(content)/1024:.1f} KB, {width}x{height}) — orig: {original_filename}")
+        size_kb = len(content) / 1024
+        self._log("INFO", f"      ✅ Image #{img_number}: {filename} ({size_kb:.1f} KB, {width}x{height}) — orig: {original_filename}")
         self._images_downloaded += 1
         return {"post_id": post_id, "url": img_url, "filename": filename, "size": len(content), "type": "image"}
 
@@ -454,7 +579,8 @@ class ArchiverService:
             post_id, vid_url, filename, file_size, content_hash,
             "video", post_url=post_url, original_filename=original_filename,
         )
-        self._log("INFO", f"      ✅ Video #{vid_number}: {filename} ({file_size/1024/1024:.1f} MB) — orig: {original_filename}")
+        size_mb = file_size / 1024 / 1024
+        self._log("INFO", f"      ✅ Video #{vid_number}: {filename} ({size_mb:.1f} MB) — orig: {original_filename}")
         self._videos_downloaded += 1
         return {"post_id": post_id, "url": vid_url, "filename": filename, "size": file_size, "type": "video"}
 
@@ -476,7 +602,10 @@ class ArchiverService:
             for url, media_type, num in tasks:
                 if stop_flag and stop_flag():
                     break
-                future = executor.submit(self.download_image if media_type == "image" else self.download_video, url, post_id, num, post_url)
+                future = executor.submit(
+                    self.download_image if media_type == "image" else self.download_video,
+                    url, post_id, num, post_url
+                )
                 future_map[future] = media_type
 
             for future in as_completed(future_map):
@@ -516,6 +645,10 @@ class ArchiverService:
         image_urls, video_urls = self.extract_media(post)
         self._log("INFO", f"      📷 {len(image_urls)} images, 🎥 {len(video_urls)} videos")
 
+        # ── Debug hook: monitor post ────────────────────────────
+        if hasattr(self, '_debug_monitor_post') and self._debug_monitor_post:
+            self._debug_monitor_post(post, post_id, len(image_urls), len(video_urls))
+
         if not image_urls and not video_urls:
             self.db.record_post_processed(post_id, post_type=post_type, post_date=post_date)
             self._posts_processed += 1
@@ -553,7 +686,7 @@ class ArchiverService:
         if not self.is_ready:
             return 0, 0
         try:
-            response = self.tumblr_client.posts(self.blog_name, id=post_id)
+            response = self.tumblr_client.posts(self.blog_name, id=post_id, npf=True)
             posts = response.get("posts", [])
             if posts:
                 return self.process_post(posts[0], post_id, parallel_count=1)
@@ -575,9 +708,11 @@ class ArchiverService:
 
         files_to_scan = []
         if self.images_dir.exists():
-            files_to_scan.extend((f, "image") for f in sorted(self.images_dir.iterdir()) if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg", ".png", ".gif", ".webp"))
+            files_to_scan.extend((f, "image") for f in sorted(self.images_dir.iterdir())
+                                if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg", ".png", ".gif", ".webp"))
         if self.videos_dir.exists():
-            files_to_scan.extend((f, "video") for f in sorted(self.videos_dir.iterdir()) if f.is_file() and f.suffix.lower() in (".mp4", ".webm", ".mov"))
+            files_to_scan.extend((f, "video") for f in sorted(self.videos_dir.iterdir())
+                                if f.is_file() and f.suffix.lower() in (".mp4", ".webm", ".mov"))
 
         image_count = video_count = errors = 0
         total = len(files_to_scan)
@@ -596,7 +731,11 @@ class ArchiverService:
                     is_valid, w, h = self._validate_image(fp)
                     if is_valid:
                         width, height = w, h
-                self.db.record_download(post_id=post_id, media_url=f"rebuilt://{fp.name}", filename=fp.name, file_size=file_size, content_hash=content_hash, media_type=media_type, width=width, height=height)
+                self.db.record_download(
+                    post_id=post_id, media_url=f"rebuilt://{fp.name}", filename=fp.name,
+                    file_size=file_size, content_hash=content_hash, media_type=media_type,
+                    width=width, height=height,
+                )
                 if media_type == "image":
                     image_count += 1
                 else:

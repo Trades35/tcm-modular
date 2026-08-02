@@ -10,6 +10,7 @@ from PySide6.QtCore import Qt, QTimer, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDateEdit,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -135,6 +136,50 @@ class ArchiverWidget(QWidget):
         dl_layout.addRow("Content:", self.type_combo)
         left_layout.addWidget(dl_group)
 
+        # ── NEW: Filters ──────────────────────────────────────
+        filters_group = QGroupBox("Filters")
+        filters_layout = QVBoxLayout(filters_group)
+
+        # Skip reblogs
+        self.skip_reblogs_cb = QCheckBox("Skip reblogged posts (original content only)")
+        self.skip_reblogs_cb.setToolTip("Only download posts that are original to this blog, not reblogs from others")
+        filters_layout.addWidget(self.skip_reblogs_cb)
+
+        # Tags filter
+        tags_row = QHBoxLayout()
+        tags_row.addWidget(QLabel("Tags:"))
+        self.tags_input = QLineEdit()
+        self.tags_input.setPlaceholderText("e.g. lux-style, selfie, boba")
+        self.tags_input.setToolTip("Only download posts tagged with these tags (comma-separated)")
+        tags_row.addWidget(self.tags_input)
+        filters_layout.addLayout(tags_row)
+
+        # Date range
+        date_row = QHBoxLayout()
+        date_row.addWidget(QLabel("From:"))
+        self.date_from = QDateEdit()
+        self.date_from.setCalendarPopup(True)
+        self.date_from.setSpecialValueText("Any")
+        self.date_from.setDate(self.date_from.minimumDate())
+        self.date_from.setToolTip("Only download posts from this date onward")
+        date_row.addWidget(self.date_from)
+
+        date_row.addWidget(QLabel("To:"))
+        self.date_to = QDateEdit()
+        self.date_to.setCalendarPopup(True)
+        self.date_to.setSpecialValueText("Any")
+        self.date_to.setDate(self.date_to.maximumDate())
+        self.date_to.setToolTip("Only download posts up to this date")
+        date_row.addWidget(self.date_to)
+        filters_layout.addLayout(date_row)
+
+        # Clear dates button
+        clear_dates_btn = QPushButton("Clear Date Range")
+        clear_dates_btn.clicked.connect(self._clear_dates)
+        filters_layout.addWidget(clear_dates_btn)
+
+        left_layout.addWidget(filters_group)
+
         # Schedule
         sched_group = QGroupBox("Schedule")
         sched_layout = QVBoxLayout(sched_group)
@@ -187,6 +232,25 @@ class ArchiverWidget(QWidget):
         left_layout.addStretch()
 
         return left
+
+    # ═══════════════════════════════════════════════════════════════
+    # FILTERS HELPERS
+    # ═══════════════════════════════════════════════════════════════
+
+    def _clear_dates(self):
+        """Reset date range to 'Any'."""
+        self.date_from.setDate(self.date_from.minimumDate())
+        self.date_to.setDate(self.date_to.maximumDate())
+
+    def _get_date_filter(self) -> dict:
+        """Return date filter dict for the worker."""
+        from datetime import datetime
+        result = {}
+        if self.date_from.date() != self.date_from.minimumDate():
+            result["from"] = self.date_from.date().toPython()
+        if self.date_to.date() != self.date_to.maximumDate():
+            result["to"] = self.date_to.date().toPython()
+        return result
 
     # ═══════════════════════════════════════════════════════════════
     # PROFILE PERSISTENCE
@@ -363,6 +427,9 @@ class ArchiverWidget(QWidget):
             content_type=self.type_combo.currentData(),
             batch_size=self.batch_spin.value(),
             parallel_count=self.parallel_spin.value(),
+            skip_reblogs=self.skip_reblogs_cb.isChecked(),
+            tags=self.tags_input.text().strip() or None,
+            date_filter=self._get_date_filter(),
         )
         self.worker.log_message.connect(self.log_to_all)
         self.worker.stats_updated.connect(self._update_stats)
@@ -627,6 +694,10 @@ class ArchiverWidget(QWidget):
         self.batch_spin.setEnabled(not running)
         self.parallel_spin.setEnabled(not running)
         self.type_combo.setEnabled(not running)
+        self.skip_reblogs_cb.setEnabled(not running)
+        self.tags_input.setEnabled(not running)
+        self.date_from.setEnabled(not running)
+        self.date_to.setEnabled(not running)
 
     def showEvent(self, event):
         super().showEvent(event)

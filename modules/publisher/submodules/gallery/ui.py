@@ -1,6 +1,7 @@
 """
 Gallery panel — thumbnail grid with inline caption/tags editor.
 Split layout: thumbnails on left, editor on right.
+Supports both images and videos.
 """
 
 from pathlib import Path
@@ -31,13 +32,14 @@ THUMB_SIZE = 120
 
 
 class _ThumbnailFrame(QFrame):
-    """Single thumbnail in the gallery grid."""
+    """Single thumbnail in the gallery grid. Supports images and videos."""
 
     clicked = Signal(str)
 
-    def __init__(self, filepath: str, parent=None):
+    def __init__(self, filepath: str, is_video: bool = False, parent=None):
         super().__init__(parent)
         self.filepath = filepath
+        self.is_video = is_video
         self._selected = False
         self.setFixedSize(THUMB_SIZE + 16, THUMB_SIZE + 40)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -60,13 +62,22 @@ class _ThumbnailFrame(QFrame):
             "QLabel { background-color: #11111b; border-radius: 4px; }"
         )
 
-        try:
-            img = Image.open(self.filepath)
-            img.thumbnail((THUMB_SIZE, THUMB_SIZE), Image.LANCZOS)
-            qimg = ImageQt(img.convert("RGBA"))
-            self.img_label.setPixmap(QPixmap.fromImage(qimg))
-        except Exception:
-            self.img_label.setText("⚠️")
+        if self.is_video:
+            # Video placeholder
+            self.img_label.setText("🎬\nVIDEO")
+            self.img_label.setStyleSheet(
+                "QLabel { background-color: #1e1e2e; border-radius: 4px; "
+                "color: #cba6f7; font-size: 18px; font-weight: bold; }"
+            )
+        else:
+            # Image thumbnail
+            try:
+                img = Image.open(self.filepath)
+                img.thumbnail((THUMB_SIZE, THUMB_SIZE), Image.Resampling.LANCZOS)
+                qimg = ImageQt(img.convert("RGBA"))
+                self.img_label.setPixmap(QPixmap.fromImage(qimg))
+            except Exception:
+                self.img_label.setText("⚠️")
 
         layout.addWidget(self.img_label, alignment=Qt.AlignmentFlag.AlignCenter)
 
@@ -221,6 +232,12 @@ class GalleryPanel(QWidget):
             "QLabel { color: #a6adc8; font-size: 11px; background: none; }"
         )
         info_layout.addWidget(self.file_name_label)
+
+        self.file_type_label = QLabel("")
+        self.file_type_label.setStyleSheet(
+            "QLabel { color: #6c7086; font-size: 10px; background: none; }"
+        )
+        info_layout.addWidget(self.file_type_label)
         right_layout.addWidget(info_group)
 
         # Caption
@@ -286,7 +303,7 @@ class GalleryPanel(QWidget):
         self._publisher = publisher
 
     def load_directory(self, directory: str):
-        """Load all images from a directory into the thumbnail grid."""
+        """Load all images and videos from a directory into the thumbnail grid."""
         self.clear()
 
         qdir = Path(directory)
@@ -294,11 +311,12 @@ class GalleryPanel(QWidget):
             return
 
         image_extensions = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
+        video_extensions = {".mp4", ".webm", ".mov"}
 
         files = sorted(
             [
                 f for f in qdir.iterdir()
-                if f.is_file() and f.suffix.lower() in image_extensions
+                if f.is_file() and f.suffix.lower() in (image_extensions | video_extensions)
             ],
             key=lambda f: f.stat().st_mtime,
             reverse=True,
@@ -307,7 +325,8 @@ class GalleryPanel(QWidget):
         columns = 4
         for i, fp in enumerate(files):
             filepath = str(fp)
-            thumb = _ThumbnailFrame(filepath)
+            is_video = fp.suffix.lower() in video_extensions
+            thumb = _ThumbnailFrame(filepath, is_video=is_video)
             thumb.clicked.connect(self._on_thumbnail_clicked)
             self._thumbnails.append(thumb)
 
@@ -324,6 +343,7 @@ class GalleryPanel(QWidget):
         self._file_metadata = {}
         self._selected_file = None
         self.file_name_label.setText("No file selected")
+        self.file_type_label.setText("")
         self.caption_edit.setEnabled(False)
         self.tags_edit.setEnabled(False)
         self.caption_edit.clear()
@@ -370,7 +390,15 @@ class GalleryPanel(QWidget):
                 break
 
         self._selected_file = filepath
-        self.file_name_label.setText(Path(filepath).name)
+        fp = Path(filepath)
+        self.file_name_label.setText(fp.name)
+        
+        # Show file type
+        if fp.suffix.lower() in (".mp4", ".webm", ".mov"):
+            self.file_type_label.setText("🎬 Video file — captions/tags optional")
+        else:
+            self.file_type_label.setText("🖼️ Image file")
+        
         self.caption_edit.setEnabled(True)
         self.tags_edit.setEnabled(True)
 

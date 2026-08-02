@@ -17,7 +17,7 @@
 ======================================
   QUICK ONE-LINER (step 2 + 3 combined)
 ======================================
-source venv/bin/activate && python main.py
+ource venv/bin/activate python main.py
 
 
 GITKEY = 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
@@ -28,3 +28,10 @@ OAuth Token:     qed3IZDxXXfKKUEn3wgxzG6zdqv5g2mb696JhHdqCXmCGd527U
 OAuth Secret:    cNzh8quRZgdJAHETCL29ygv9iv18mOOLhtC5VGSTkNXzXwwS1N
 
 google gemini: AIzaSyCX65CGu9G7RMiU4kiYkisQ7s15y4qmez8
+
+client: 1531994128093679726
+secret: oxYyg8FnI7myCTetUTn9Me4tvi5WCyMV
+
+Go Live
+client: 1532171445877342359
+Secret: 3et5l-PuApA3QHHgSfi3BC8mK-guiqwoR

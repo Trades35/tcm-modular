@@ -102,6 +102,18 @@ class PublisherWidget(QWidget):
         state_form.addRow("Post as:", self.state_combo)
         left_layout.addWidget(state_group)
 
+        # NPF toggle
+        npf_group = QGroupBox("Post Format")
+        npf_layout = QVBoxLayout(npf_group)
+        self.npf_cb = QCheckBox("Use NPF format (recommended)")
+        self.npf_cb.setToolTip(
+            "NPF supports mixed media (text + images + video).\n"
+            "Legacy format is image-only but faster."
+        )
+        self.npf_cb.setChecked(True)
+        npf_layout.addWidget(self.npf_cb)
+        left_layout.addWidget(npf_group)
+
         # Queue folder
         path_group = QGroupBox("Queue Folder")
         path_layout = QVBoxLayout(path_group)
@@ -300,7 +312,7 @@ class PublisherWidget(QWidget):
             self.blog_combo.setEnabled(True)
 
     def _get_selected_blog(self) -> str:
-        """Get the actual blog name from the combo (handles both display label and data)."""
+        """Get the actual blog name from the combo."""
         data = self.blog_combo.currentData()
         if data:
             return data
@@ -456,6 +468,7 @@ class PublisherWidget(QWidget):
 
         state = self.state_combo.currentData()
         caption = self.caption_input.toPlainText().strip() or None
+        use_npf = self.npf_cb.isChecked()
 
         ai_enabled = self.ai_enabled_cb.isChecked()
         self.cfg.ai_enabled = ai_enabled
@@ -467,8 +480,11 @@ class PublisherWidget(QWidget):
         if ai_enabled and not caption:
             self.log_to_all("INFO", "🤖 AI captions enabled — using Gemini")
 
+        if use_npf:
+            self.log_to_all("INFO", "📦 Using NPF content block format")
+
         self.worker = PublisherWorker(blog_name=blog)
-        self.worker.set_upload_all(state=state, caption=caption)
+        self.worker.set_upload_all(state=state, caption=caption, use_npf=use_npf)
         self.worker.log_message.connect(self.log_to_all)
         self.worker.progress_update.connect(
             lambda cur, tot: self.log_to_all("INFO", f"Progress: {cur}/{tot}")
@@ -492,12 +508,15 @@ class PublisherWidget(QWidget):
             return
 
         state = self.state_combo.currentData()
+        use_npf = self.npf_cb.isChecked()
 
         self._set_running(True)
         self.log_to_all("INFO", f"Uploading {len(items)} selected file(s)...")
+        if use_npf:
+            self.log_to_all("INFO", "📦 Using NPF content block format")
 
         self.worker = PublisherWorker(blog_name=blog)
-        self.worker.set_upload_selected(items=items, state=state)
+        self.worker.set_upload_selected(items=items, state=state, use_npf=use_npf)
         self.worker.log_message.connect(self.log_to_all)
         self.worker.progress_update.connect(
             lambda cur, tot: self.log_to_all("INFO", f"Progress: {cur}/{tot}")
