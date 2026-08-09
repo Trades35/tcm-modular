@@ -17,7 +17,7 @@
 ======================================
   QUICK ONE-LINER (step 2 + 3 combined)
 ======================================
-ource venv/bin/activate python main.py
+source venv/bin/activate python main.py
 
 
 GITKEY = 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
