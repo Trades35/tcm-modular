@@ -2,15 +2,15 @@ name: Build TCM Modular
 
 on:
   push:
-    branches: [main]
+    branches: [beta, alpha, main]
   workflow_dispatch:
 
 jobs:
   build-linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install system dependencies
@@ -56,7 +56,7 @@ jobs:
             --hidden-import icrawler \
             main.py
       - name: Upload artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: TCM-Modular-Linux
           path: dist/TCM-Modular
@@ -64,8 +64,8 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install dependencies
@@ -107,7 +107,7 @@ jobs:
             --hidden-import icrawler `
             main.py
       - name: Upload artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: TCM-Modular-Windows
           path: dist/TCM-Modular.exe
