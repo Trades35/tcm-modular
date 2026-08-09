@@ -51,6 +51,12 @@ class ArchiverWidget(QWidget):
         self._restore_last_profile()
         self._load_sub_modules()
 
+        # ── FIX: Force initial profile load after sub-modules are loaded ──
+        # This ensures Gallery, Videos, etc. show data on first launch
+        current_profile = self.profile_combo.currentText()
+        if current_profile and current_profile != "No profiles — add in Archiver":
+            self._on_profile_changed(current_profile)
+
     def _setup_ui(self):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -136,16 +142,14 @@ class ArchiverWidget(QWidget):
         dl_layout.addRow("Content:", self.type_combo)
         left_layout.addWidget(dl_group)
 
-        # ── NEW: Filters ──────────────────────────────────────
+        # ── Filters ──────────────────────────────────────
         filters_group = QGroupBox("Filters")
         filters_layout = QVBoxLayout(filters_group)
 
-        # Skip reblogs
         self.skip_reblogs_cb = QCheckBox("Skip reblogged posts (original content only)")
         self.skip_reblogs_cb.setToolTip("Only download posts that are original to this blog, not reblogs from others")
         filters_layout.addWidget(self.skip_reblogs_cb)
 
-        # Tags filter
         tags_row = QHBoxLayout()
         tags_row.addWidget(QLabel("Tags:"))
         self.tags_input = QLineEdit()
@@ -154,7 +158,6 @@ class ArchiverWidget(QWidget):
         tags_row.addWidget(self.tags_input)
         filters_layout.addLayout(tags_row)
 
-        # Date range
         date_row = QHBoxLayout()
         date_row.addWidget(QLabel("From:"))
         self.date_from = QDateEdit()
@@ -173,7 +176,6 @@ class ArchiverWidget(QWidget):
         date_row.addWidget(self.date_to)
         filters_layout.addLayout(date_row)
 
-        # Clear dates button
         clear_dates_btn = QPushButton("Clear Date Range")
         clear_dates_btn.clicked.connect(self._clear_dates)
         filters_layout.addWidget(clear_dates_btn)
@@ -341,15 +343,21 @@ class ArchiverWidget(QWidget):
             self._update_output_label()
 
     def _on_profile_changed(self, name: str):
+        """Called when the user selects a different blog profile."""
         self._save_last_profile(name)
         profile = self.cfg.get_profile(name)
         if profile:
             self.output_label.setText(profile.get("output_dir", "Not set"))
         else:
             self.output_label.setText("Not set")
+
+        # ── Force refresh all sub-modules ──────────────────────────
         for _, _, widget, _ in self._sub_tabs:
             if hasattr(widget, "on_profile_changed"):
                 widget.on_profile_changed(name)
+            # Also force a refresh if the widget has a refresh method
+            if hasattr(widget, "refresh"):
+                widget.refresh()
 
     def _update_output_label(self):
         name = self.profile_combo.currentText()
@@ -703,3 +711,8 @@ class ArchiverWidget(QWidget):
         super().showEvent(event)
         self._load_profiles()
         self._restore_last_profile()
+
+        # ── FIX: Force refresh when tab becomes visible ────────
+        current_profile = self.profile_combo.currentText()
+        if current_profile and current_profile != "No profiles — add in Archiver":
+            self._on_profile_changed(current_profile)

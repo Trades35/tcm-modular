@@ -1,9 +1,10 @@
 """
 Gallery panel — thumbnail grid with inline caption/tags editor.
 Split layout: thumbnails on left, editor on right.
-Supports both images and videos.
+Supports both images and videos, scans subfolders recursively.
 """
 
+import os
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -63,14 +64,12 @@ class _ThumbnailFrame(QFrame):
         )
 
         if self.is_video:
-            # Video placeholder
             self.img_label.setText("🎬\nVIDEO")
             self.img_label.setStyleSheet(
                 "QLabel { background-color: #1e1e2e; border-radius: 4px; "
                 "color: #cba6f7; font-size: 18px; font-weight: bold; }"
             )
         else:
-            # Image thumbnail
             try:
                 img = Image.open(self.filepath)
                 img.thumbnail((THUMB_SIZE, THUMB_SIZE), Image.Resampling.LANCZOS)
@@ -131,11 +130,9 @@ class GalleryPanel(QWidget):
         self._setup_ui()
 
     def _setup_ui(self):
-        # Outer container with proper background and border
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
 
-        # Main container with background matching tab pane
         container = QWidget()
         container.setStyleSheet(
             "QWidget#gallery_container { background-color: #11111b; border-radius: 6px; }"
@@ -303,7 +300,7 @@ class GalleryPanel(QWidget):
         self._publisher = publisher
 
     def load_directory(self, directory: str):
-        """Load all images and videos from a directory into the thumbnail grid."""
+        """Load all images and videos from a directory and its subfolders recursively."""
         self.clear()
 
         qdir = Path(directory)
@@ -312,15 +309,17 @@ class GalleryPanel(QWidget):
 
         image_extensions = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
         video_extensions = {".mp4", ".webm", ".mov"}
+        all_extensions = image_extensions | video_extensions
 
-        files = sorted(
-            [
-                f for f in qdir.iterdir()
-                if f.is_file() and f.suffix.lower() in (image_extensions | video_extensions)
-            ],
-            key=lambda f: f.stat().st_mtime,
-            reverse=True,
-        )
+        # Recursively scan all subfolders
+        files = []
+        for root, dirs, filenames in os.walk(qdir):
+            for fname in filenames:
+                fp = Path(root) / fname
+                if fp.is_file() and fp.suffix.lower() in all_extensions:
+                    files.append(fp)
+
+        files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
 
         columns = 4
         for i, fp in enumerate(files):
@@ -392,13 +391,13 @@ class GalleryPanel(QWidget):
         self._selected_file = filepath
         fp = Path(filepath)
         self.file_name_label.setText(fp.name)
-        
+
         # Show file type
         if fp.suffix.lower() in (".mp4", ".webm", ".mov"):
             self.file_type_label.setText("🎬 Video file — captions/tags optional")
         else:
             self.file_type_label.setText("🖼️ Image file")
-        
+
         self.caption_edit.setEnabled(True)
         self.tags_edit.setEnabled(True)
 
