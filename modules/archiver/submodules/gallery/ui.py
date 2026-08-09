@@ -28,7 +28,9 @@ from PIL import Image
 from PIL.ImageQt import ImageQt
 
 
+
 THUMB_SIZE = 64
+PREVIEW_SIZE = (500, 400)
 
 
 class GalleryWidget(QWidget):
@@ -169,7 +171,7 @@ class GalleryWidget(QWidget):
             item.setData(Qt.ItemDataRole.UserRole, str(fp))
             try:
                 img = Image.open(fp)
-                img.thumbnail((THUMB_SIZE, THUMB_SIZE), Image.LANCZOS)
+                img.thumbnail((THUMB_SIZE, THUMB_SIZE), Image.Resampling.LANCZOS)
                 qimg = ImageQt(img.convert("RGBA"))
                 item.setIcon(QIcon(QPixmap.fromImage(qimg)))
             except Exception:
@@ -189,7 +191,7 @@ class GalleryWidget(QWidget):
 
         try:
             img = Image.open(filepath)
-            img.thumbnail((500, 400), Image.LANCZOS)
+            img.thumbnail(PREVIEW_SIZE, Image.Resampling.LANCZOS)
             qimg = ImageQt(img.convert("RGBA"))
             self.preview_label.setPixmap(QPixmap.fromImage(qimg))
             self.preview_label.setStyleSheet("background-color: #11111b; border-radius: 6px;")
@@ -409,7 +411,7 @@ class GalleryWidget(QWidget):
             if system == "Darwin":
                 subprocess.Popen(["open", path])
             elif system == "Windows":
-                os.startfile(path)
+                os.startfile(path)  # type: ignore[attr-defined]
             else:
                 subprocess.Popen(["xdg-open", path])
         except Exception:

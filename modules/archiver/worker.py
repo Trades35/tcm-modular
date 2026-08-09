@@ -31,6 +31,9 @@ class ArchiverWorker(QThread):
         content_type: str = "all",
         batch_size: int = 20,
         parallel_count: int = 4,
+        skip_reblogs: bool = False,
+        tags: str = None,
+        date_filter: dict = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -40,6 +43,9 @@ class ArchiverWorker(QThread):
         self.content_type = content_type
         self.batch_size = batch_size
         self.parallel_count = parallel_count
+        self.skip_reblogs = skip_reblogs
+        self.tags = tags
+        self.date_filter = date_filter or {}
         self._stop_requested = False
 
     def run(self):
@@ -60,6 +66,18 @@ class ArchiverWorker(QThread):
 
             service.reset_counters()
             service._log_callback = lambda level, msg: self.log_message.emit(level, msg)
+
+            # ── Debug monitoring (optional, won't crash if module missing) ──
+            try:
+                from modules.debug.service import get_debug_service
+                debug = get_debug_service()
+                service._debug_monitor_batch = debug.monitor_batch
+                service._debug_monitor_post = debug.monitor_post
+                self.log_message.emit("INFO", "🐛 Debug monitoring active")
+            except ImportError:
+                self.log_message.emit("INFO", "Debug module not installed — monitoring skipped")
+            except Exception as e:
+                self.log_message.emit("WARNING", f"Debug init failed: {e}")
 
             # Fetch posts
             posts = service.fetch_posts(
@@ -82,6 +100,65 @@ class ArchiverWorker(QThread):
                 self.download_complete.emit()
                 return
 
+            # ── Apply filters ──────────────────────────────────
+            original_count = len(posts)
+
+            # Filter: skip reblogs
+            if self.skip_reblogs:
+                posts = [p for p in posts if not p.get("reblogged_from_id")]
+                skipped = original_count - len(posts)
+                if skipped:
+                    self.log_message.emit(
+                        "INFO", f"⏭ Skipped {skipped} reblogged post(s)"
+                    )
+                    original_count = len(posts)
+
+            # Filter: date range
+            if self.date_filter.get("from") or self.date_filter.get("to"):
+                from datetime import datetime
+                filtered = []
+                for p in posts:
+                    timestamp = p.get("timestamp")
+                    if not timestamp:
+                        filtered.append(p)
+                        continue
+                    post_date = datetime.fromtimestamp(timestamp)
+                    if self.date_filter.get("from") and post_date.date() < self.date_filter["from"]:
+                        continue
+                    if self.date_filter.get("to") and post_date.date() > self.date_filter["to"]:
+                        continue
+                    filtered.append(p)
+                skipped = original_count - len(filtered)
+                if skipped:
+                    self.log_message.emit(
+                        "INFO", f"⏭ Skipped {skipped} post(s) outside date range"
+                    )
+                posts = filtered
+                original_count = len(posts)
+
+            # Filter: tags
+            if self.tags:
+                tag_list = [t.strip().lower() for t in self.tags.split(",") if t.strip()]
+                if tag_list:
+                    filtered = []
+                    for p in posts:
+                        post_tags = [t.lower() for t in p.get("tags", [])]
+                        if any(tag in post_tags for tag in tag_list):
+                            filtered.append(p)
+                    skipped = original_count - len(filtered)
+                    if skipped:
+                        self.log_message.emit(
+                            "INFO", f"⏭ Skipped {skipped} post(s) not matching tags: {', '.join(tag_list)}"
+                        )
+                    posts = filtered
+
+            if not posts:
+                self.log_message.emit("INFO", "No posts remaining after filters.")
+                service.close()
+                self.download_complete.emit()
+                return
+
+            # ── Process posts ──────────────────────────────────
             total = len(posts)
             self.post_progress.emit(0, total)
 

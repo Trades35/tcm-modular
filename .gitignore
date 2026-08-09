@@ -1,14 +1,57 @@
+# Virtual environment
 venv/
+env/
+.venv/
+
+# Python cache
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
+
+# OS files
 .DS_Store
+Thumbs.db
+
+# Build directories
 dist/
 build/
 *.spec
+
+# TCM folders
 tumblr_smart/
 downloads/
 queue/
 uploaded/
 temp_google/
+
+# Databases
 *.db
+
+# Config (contains API keys)
 config.json
+
+# Logs
+*.log
+
+# IDE settings
+.vscode/
+.idea/
+*.swp
+
+# Backups
+*.bak
+*.tmp
+
+# Keys
+*.pem
+*.key
+
+# Environment
+*.env
+
+# Mac resource forks
+._*
+
+# Sensitive files
+RUN_ME.txt

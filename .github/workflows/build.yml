@@ -2,7 +2,7 @@ name: Build TCM Modular
 
 on:
   push:
-    branches: [beta, alpha, main]
+    branches: [main]
   workflow_dispatch:
 
 jobs:

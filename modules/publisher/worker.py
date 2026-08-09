@@ -4,13 +4,9 @@ Thin wrapper — all logic in PublisherService.
 """
 
 import logging
-import shutil
-import time
-from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
-from core.config import get_config
 from .service import PublisherService
 
 logger = logging.getLogger(__name__)
@@ -35,19 +31,47 @@ class PublisherWorker(QThread):
         self._state = "queue"
         self._caption = None
         self._items = None
+        self._use_npf = False
+        self._mature_override = "auto"
+        self._mature_label = "safe"
+        self._mature_sub_options = []
 
     def set_scan(self):
         self._mode = "scan"
 
-    def set_upload_all(self, state: str = "queue", caption: str = None):
+    def set_upload_all(
+        self,
+        state: str = "queue",
+        caption: str = None,
+        use_npf: bool = False,
+        mature_override: str = "auto",
+        mature_label: str = "safe",
+        mature_sub_options: list = None,
+    ):
         self._mode = "upload_all"
         self._state = state
         self._caption = caption
+        self._use_npf = use_npf
+        self._mature_override = mature_override
+        self._mature_label = mature_label
+        self._mature_sub_options = mature_sub_options or []
 
-    def set_upload_selected(self, items: list, state: str = "queue"):
+    def set_upload_selected(
+        self,
+        items: list,
+        state: str = "queue",
+        use_npf: bool = False,
+        mature_override: str = "auto",
+        mature_label: str = "safe",
+        mature_sub_options: list = None,
+    ):
         self._mode = "upload_selected"
         self._items = items
         self._state = state
+        self._use_npf = use_npf
+        self._mature_override = mature_override
+        self._mature_label = mature_label
+        self._mature_sub_options = mature_sub_options or []
 
     def run(self):
         try:
@@ -95,65 +119,17 @@ class PublisherWorker(QThread):
         if self._stop_requested:
             return
 
-        cfg = get_config()
-        use_ai = not self._caption and cfg.ai_enabled and cfg.has_gemini_key
+        count = service.upload_all(
+            state=self._state,
+            caption=self._caption,
+            stop_flag=lambda: self._stop_requested,
+            use_npf=self._use_npf,
+            mature_override=self._mature_override,
+            mature_label=self._mature_label,
+            mature_sub_options=self._mature_sub_options,
+        )
 
-        if use_ai:
-            service._log("INFO", "🤖 Gemini AI captions enabled — generating per image...")
-
-        rows = service.db.get_queued_files()
-        if not rows:
-            service._log("INFO", "No queued files to upload.")
-            self.upload_complete.emit(0)
-            return
-
-        total = len(rows)
-        service._log("INFO", f"Uploading {total} file(s) to {service.blog_name}...")
-        success = 0
-
-        for i, row in enumerate(rows):
-            if self._stop_requested:
-                service._log("INFO", "Upload aborted.")
-                break
-
-            row_id = row[0]
-            filename = row[1]
-            filepath = service.queue_dir / filename
-
-            if not filepath.exists():
-                service._log("WARNING", f"  [skipped] {filename} — file not found.")
-                continue
-
-            img_caption = self._caption
-            if use_ai:
-                service._log("INFO", f"  🤖 Generating caption for {filename}...")
-                img_caption = service.generate_caption(str(filepath))
-                if img_caption:
-                    service._log("INFO", f"  📝 Caption: {img_caption}")
-                    self.caption_generated.emit()
-
-            try:
-                service.client.create_photo(
-                    service.blog_name,
-                    state=self._state,
-                    data=str(filepath),
-                    caption=img_caption or "",
-                )
-
-                dest = service.uploaded_dir / filename
-                shutil.move(str(filepath), str(dest))
-                service.db.mark_uploaded(filename)
-
-                service._log("INFO", f"  ✅ [uploaded] {filename}")
-                success += 1
-                self.progress_update.emit(i + 1, total)
-                time.sleep(2)
-
-            except Exception as e:
-                service._log("ERROR", f"  ❌ [error] {filename} — {e}")
-
-        service._log("INFO", f"✅ Done. {success}/{total} uploaded successfully.")
-        self.upload_complete.emit(success)
+        self.upload_complete.emit(count)
         self.status_update.emit(service.get_queue_status())
 
     def _run_upload_selected(self, service: PublisherService):
@@ -165,6 +141,10 @@ class PublisherWorker(QThread):
             items=self._items,
             state=self._state,
             stop_flag=lambda: self._stop_requested,
+            use_npf=self._use_npf,
+            mature_override=self._mature_override,
+            mature_label=self._mature_label,
+            mature_sub_options=self._mature_sub_options,
         )
         self.upload_complete.emit(count)
 

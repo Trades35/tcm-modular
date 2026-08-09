@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -43,6 +44,8 @@ class PublisherWidget(QWidget):
         self.cfg = get_config()
         self.worker = None
         self._sub_tabs = []
+        self._schedule_timer = None
+        self._scheduled = False
 
         # Gemini quota tracking
         self._requests_today = 0
@@ -84,7 +87,7 @@ class PublisherWidget(QWidget):
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(8)
 
-        # Blog selector
+        # ── Blog selector ──────────────────────────────────────
         blog_group = QGroupBox("Target Blog")
         blog_form = QFormLayout(blog_group)
         self.blog_combo = QComboBox()
@@ -92,7 +95,7 @@ class PublisherWidget(QWidget):
         blog_form.addRow("Upload to:", self.blog_combo)
         left_layout.addWidget(blog_group)
 
-        # Post state
+        # ── Post state ─────────────────────────────────────────
         state_group = QGroupBox("Post Options")
         state_form = QFormLayout(state_group)
         self.state_combo = QComboBox()
@@ -102,7 +105,71 @@ class PublisherWidget(QWidget):
         state_form.addRow("Post as:", self.state_combo)
         left_layout.addWidget(state_group)
 
-        # Queue folder
+        # ── NPF toggle ─────────────────────────────────────────
+        npf_group = QGroupBox("Post Format")
+        npf_layout = QVBoxLayout(npf_group)
+        self.npf_cb = QCheckBox("Use NPF format (recommended)")
+        self.npf_cb.setToolTip(
+            "NPF supports mixed media (text + images + video).\n"
+            "Legacy format is image-only but faster."
+        )
+        self.npf_cb.setChecked(True)
+        npf_layout.addWidget(self.npf_cb)
+        left_layout.addWidget(npf_group)
+
+        # ── Content Labels ─────────────────────────────────────
+        label_group = QGroupBox("Content Labels")
+        label_layout = QVBoxLayout(label_group)
+
+        self.mature_combo = QComboBox()
+        self.mature_combo.addItem("For Everyone", "safe")
+        self.mature_combo.addItem("Mature (18+)", "adult")
+        self.mature_combo.setToolTip(
+            "For Everyone: no mature label\n"
+            "Mature: marks post as mature"
+        )
+        label_layout.addWidget(self.mature_combo)
+
+        # Sub-options (mature sub-labels)
+        self.drug_cb = QCheckBox("Drug and alcohol addiction")
+        self.violence_cb = QCheckBox("Violence")
+        self.sexual_cb = QCheckBox("Sexual themes")
+
+        # Initially disabled (only for Mature)
+        self.drug_cb.setEnabled(False)
+        self.violence_cb.setEnabled(False)
+        self.sexual_cb.setEnabled(False)
+
+        # Connect dropdown to enable/disable sub-options
+        self.mature_combo.currentIndexChanged.connect(self._on_mature_changed)
+
+        label_layout.addWidget(self.drug_cb)
+        label_layout.addWidget(self.violence_cb)
+        label_layout.addWidget(self.sexual_cb)
+
+        left_layout.addWidget(label_group)
+
+        # ── Mature Auto-Label (folder-based) ───────────────────
+        mature_auto_group = QGroupBox("Mature Auto-Label")
+        mature_auto_layout = QVBoxLayout(mature_auto_group)
+
+        self.mature_auto_combo = QComboBox()
+        self.mature_auto_combo.addItem("Auto (based on folder)", "auto")
+        self.mature_auto_combo.addItem("Mature (18+)", "adult")
+        self.mature_auto_combo.setToolTip(
+            "Auto: uses folder name or 'mature:adult' in folder tags\n"
+            "Mature: forces mature label on all uploads"
+        )
+        mature_auto_layout.addWidget(self.mature_auto_combo)
+
+        mature_auto_info = QLabel("Folders: adult/, nsfw/, mature/, spicy/, 18plus/ → auto-labeled")
+        mature_auto_info.setStyleSheet("color: #6c7086; font-size: 10px;")
+        mature_auto_info.setWordWrap(True)
+        mature_auto_layout.addWidget(mature_auto_info)
+
+        left_layout.addWidget(mature_auto_group)
+
+        # ── Queue folder ────────────────────────────────────────
         path_group = QGroupBox("Queue Folder")
         path_layout = QVBoxLayout(path_group)
         path_row = QHBoxLayout()
@@ -120,7 +187,39 @@ class PublisherWidget(QWidget):
         path_layout.addWidget(self.open_folder_btn)
         left_layout.addWidget(path_group)
 
-        # Queue Status
+        # ── Folder auto-tags ────────────────────────────────────
+        ft_group = QGroupBox("Folder Auto-Tags")
+        ft_layout = QVBoxLayout(ft_group)
+        ft_help = QLabel(
+            "Create subfolders in your queue folder.\n"
+            "Map folder names to comma-separated tags below.\n"
+            "Files in subfolders inherit these tags automatically.\n\n"
+            "Add 'mature:adult' or 'mature:safe' to override.\n"
+            "🆕 New folders are auto-detected and added here on scan."
+        )
+        ft_help.setStyleSheet("color: #6c7086; font-size: 10px;")
+        ft_help.setWordWrap(True)
+        ft_layout.addWidget(ft_help)
+
+        self.folder_tags_edit = QPlainTextEdit()
+        self.folder_tags_edit.setPlaceholderText(
+            "folder_name: tag1, tag2, tag3\n"
+            "cars: cars, luxury, lifestyle\n"
+            "selfies: selfie, hot, lux-style\n"
+            "adult: adult, mature, 18plus, mature:adult\n"
+            "gym: fitness, workout, mature:safe"
+        )
+        self.folder_tags_edit.setMaximumHeight(100)
+        self._load_folder_tags()
+        ft_layout.addWidget(self.folder_tags_edit)
+
+        save_ft_btn = QPushButton("💾  Save Folder Tags")
+        save_ft_btn.clicked.connect(self._save_folder_tags)
+        ft_layout.addWidget(save_ft_btn)
+
+        left_layout.addWidget(ft_group)
+
+        # ── Queue Status ────────────────────────────────────────
         status_group = QGroupBox("Queue Status")
         status_layout = QFormLayout(status_group)
         self.queued_label = QLabel("0")
@@ -131,7 +230,33 @@ class PublisherWidget(QWidget):
         status_layout.addRow("Skipped:", self.skipped_label)
         left_layout.addWidget(status_group)
 
-        # Caption
+        # ── Schedule ──────────────────────────────────────────────
+        sched_group = QGroupBox("Schedule")
+        sched_layout = QVBoxLayout(sched_group)
+
+        self.schedule_cb = QCheckBox("Enable scheduled uploads")
+        self.schedule_cb.toggled.connect(self._on_schedule_toggled)
+        sched_layout.addWidget(self.schedule_cb)
+
+        interval_row = QHBoxLayout()
+        interval_row.addWidget(QLabel("Interval (min):"))
+        self.interval_spin = QSpinBox()
+        self.interval_spin.setRange(5, 1440)
+        self.interval_spin.setValue(60)
+        self.interval_spin.setEnabled(False)
+        self.schedule_cb.toggled.connect(self.interval_spin.setEnabled)
+        self.interval_spin.valueChanged.connect(self._on_interval_changed)
+        interval_row.addWidget(self.interval_spin)
+        sched_layout.addLayout(interval_row)
+
+        self.countdown_label = QLabel("")
+        self.countdown_label.setStyleSheet("color: #f9e2af; font-size: 12px;")
+        self.countdown_label.setVisible(False)
+        sched_layout.addWidget(self.countdown_label)
+
+        left_layout.addWidget(sched_group)
+
+        # ── Caption ─────────────────────────────────────────────
         caption_group = QGroupBox("Caption (all files)")
         caption_layout = QVBoxLayout(caption_group)
         self.caption_input = QPlainTextEdit()
@@ -143,7 +268,7 @@ class PublisherWidget(QWidget):
         caption_layout.addWidget(self.caption_input)
         left_layout.addWidget(caption_group)
 
-        # AI Caption controls
+        # ── AI Caption controls ─────────────────────────────────
         ai_group = QGroupBox("AI Captions (Gemini)")
         ai_layout = QVBoxLayout(ai_group)
         self.ai_enabled_cb = QCheckBox("Use AI-generated captions")
@@ -167,7 +292,7 @@ class PublisherWidget(QWidget):
         ai_layout.addWidget(ai_hint)
         left_layout.addWidget(ai_group)
 
-        # Action buttons
+        # ── Action buttons ──────────────────────────────────────
         actions_group = QGroupBox("Actions")
         actions_layout = QVBoxLayout(actions_group)
 
@@ -194,6 +319,74 @@ class PublisherWidget(QWidget):
         left_layout.addStretch()
 
         return left
+
+    # ═══════════════════════════════════════════════════════════════
+    # CONTENT LABELS
+    # ═══════════════════════════════════════════════════════════════
+
+    def _on_mature_changed(self):
+        """Enable sub-options only when Mature is selected."""
+        is_mature = self.mature_combo.currentData() == "adult"
+        self.drug_cb.setEnabled(is_mature)
+        self.violence_cb.setEnabled(is_mature)
+        self.sexual_cb.setEnabled(is_mature)
+
+    def _get_mature_sub_options(self) -> list:
+        """Get the list of selected mature sub-options."""
+        options = []
+        if self.drug_cb.isChecked():
+            options.append("drugs")
+        if self.violence_cb.isChecked():
+            options.append("violence")
+        if self.sexual_cb.isChecked():
+            options.append("sexual")
+        return options
+
+    # ═══════════════════════════════════════════════════════════════
+    # FOLDER AUTO-TAGS
+    # ═══════════════════════════════════════════════════════════════
+
+    def _load_folder_tags(self):
+        """Load folder-to-tag mappings from the Publisher database."""
+        queue_dir = self._get_queue_path()
+        db_path = Path(queue_dir).resolve().parent / "publisher.db"
+        if db_path.exists():
+            try:
+                db = PublisherDatabase(db_path)
+                db.init_tables()
+                existing = db.get_folder_tags()
+                db.close()
+                if existing:
+                    lines = [f"{k}: {v}" for k, v in existing.items()]
+                    self.folder_tags_edit.setPlainText("\n".join(lines))
+            except Exception:
+                pass
+
+    def _save_folder_tags(self):
+        """Parse and save folder-to-tag mappings to the Publisher database."""
+        raw = self.folder_tags_edit.toPlainText().strip()
+        mappings = {}
+        for line in raw.split("\n"):
+            line = line.strip()
+            if ":" in line:
+                folder, tags = line.split(":", 1)
+                folder = folder.strip()
+                tags = tags.strip()
+                if folder and tags:
+                    mappings[folder] = tags
+
+        queue_dir = self._get_queue_path()
+        db_path = Path(queue_dir).resolve().parent / "publisher.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        try:
+            db = PublisherDatabase(db_path)
+            db.init_tables()
+            db.set_folder_tags(mappings)
+            db.close()
+            QMessageBox.information(self, "Saved", f"Saved {len(mappings)} folder tag mapping(s).")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to save folder tags: {e}")
 
     # ═══════════════════════════════════════════════════════════════
     # SUB-MODULE REGISTRATION
@@ -226,7 +419,6 @@ class PublisherWidget(QWidget):
         self._connect_sub_modules()
 
     def _connect_sub_modules(self):
-        """Wire up Gallery's upload_requested signal to Publisher."""
         for _, name, widget, _ in self._sub_tabs:
             if name == "gallery" and hasattr(widget, "upload_requested"):
                 widget.upload_requested.connect(self._on_queue_upload)
@@ -240,13 +432,11 @@ class PublisherWidget(QWidget):
         return self._get_queue_path()
 
     def log_to_all(self, level: str, message: str):
-        """Broadcast log to all sub-modules that have append_log."""
         for _, _, widget, _ in self._sub_tabs:
             if hasattr(widget, "append_log"):
                 widget.append_log(level, message)
 
     def refresh_gallery(self):
-        """Tell the gallery sub-module to reload."""
         for _, name, widget, _ in self._sub_tabs:
             if name == "gallery" and hasattr(widget, "load_directory"):
                 widget.load_directory(self._get_queue_path())
@@ -257,11 +447,9 @@ class PublisherWidget(QWidget):
     # ═══════════════════════════════════════════════════════════════
 
     def _load_blog_list(self):
-        """Fetch available blogs from Tumblr API."""
         self.blog_combo.clear()
         self.blog_combo.setEnabled(False)
 
-        # Try to get blogs from API
         try:
             from .service import PublisherService
             service = PublisherService(blog_name="")
@@ -287,7 +475,6 @@ class PublisherWidget(QWidget):
         except Exception:
             pass
 
-        # Fallback: use profiles from config
         for p in self.cfg.profiles:
             name = p.get("name", "")
             if name:
@@ -300,7 +487,6 @@ class PublisherWidget(QWidget):
             self.blog_combo.setEnabled(True)
 
     def _get_selected_blog(self) -> str:
-        """Get the actual blog name from the combo (handles both display label and data)."""
         data = self.blog_combo.currentData()
         if data:
             return data
@@ -318,6 +504,7 @@ class PublisherWidget(QWidget):
             self.cfg.publisher_settings = pub
             self.cfg.save()
             self.queue_path_label.setText(directory)
+            self._load_folder_tags()
 
     def _open_queue_folder(self):
         path = self._get_queue_path()
@@ -392,6 +579,9 @@ class PublisherWidget(QWidget):
         else:
             self.ai_status_label.setText("● Not configured")
             self.ai_status_label.setStyleSheet("color: #f38ba8; font-size: 12px;")
+            if self._quota_reset_timer is not None:
+                self._quota_reset_timer.stop()
+                self._quota_reset_timer = None
 
     def _update_quota_display(self):
         seconds = self._get_seconds_until_quota_reset()
@@ -416,6 +606,79 @@ class PublisherWidget(QWidget):
     def _reset_minute_count(self):
         self._requests_this_minute = 0
         self._update_quota_display()
+
+    # ═══════════════════════════════════════════════════════════════
+    # SCHEDULE
+    # ═══════════════════════════════════════════════════════════════
+
+    def _on_schedule_toggled(self, checked: bool):
+        if checked:
+            self._start_schedule()
+        else:
+            self._stop_schedule()
+
+    def _start_schedule(self):
+        interval_ms = self.interval_spin.value() * 60 * 1000
+        self._schedule_timer = QTimer(self)
+        self._schedule_timer.timeout.connect(self._scheduled_run)
+        self._schedule_timer.start(interval_ms)
+        self._scheduled = True
+        self._countdown_seconds = self.interval_spin.value() * 60
+        self.countdown_label.setVisible(True)
+        self._update_countdown()
+        self._countdown_ticker = QTimer(self)
+        self._countdown_ticker.timeout.connect(self._tick_countdown)
+        self._countdown_ticker.start(1000)
+        self.log_to_all("INFO", f"Scheduled run every {self.interval_spin.value()} minutes (scan + upload)")
+
+    def _stop_schedule(self):
+        if self._schedule_timer:
+            self._schedule_timer.stop()
+            self._schedule_timer = None
+        if hasattr(self, '_countdown_ticker') and self._countdown_ticker:
+            self._countdown_ticker.stop()
+        self._scheduled = False
+        self.countdown_label.setVisible(False)
+        self.log_to_all("INFO", "Schedule stopped")
+
+    def _on_interval_changed(self, value: int):
+        if self._scheduled:
+            self._stop_schedule()
+            self._start_schedule()
+
+    def _scheduled_run(self):
+        """Called by the scheduler timer — runs scan + upload."""
+        if self.worker and self.worker.isRunning():
+            self.log_to_all("WARNING", "⏰ Scheduled run skipped — worker is already running.")
+            return
+
+        # ── Step 1: Scan for new files ──────────────────────────────
+        self.log_to_all("INFO", "⏰ Scheduled scan starting...")
+        self._on_scan()
+
+        # ── Step 2: Upload queued files ─────────────────────────────
+        # Wait a moment for the scan to finish, then upload
+        QTimer.singleShot(2000, self._scheduled_upload)
+
+        # ── Reset countdown ──────────────────────────────────────────
+        self._countdown_seconds = self.interval_spin.value() * 60
+        self._update_countdown()
+
+    def _scheduled_upload(self):
+        """Called after scan finishes — runs upload."""
+        self.log_to_all("INFO", "⏰ Scheduled upload starting...")
+        self._on_upload()
+
+    def _tick_countdown(self):
+        self._countdown_seconds -= 1
+        if self._countdown_seconds <= 0:
+            self._countdown_seconds = self.interval_spin.value() * 60
+        self._update_countdown()
+
+    def _update_countdown(self):
+        mins = self._countdown_seconds // 60
+        secs = self._countdown_seconds % 60
+        self.countdown_label.setText(f"Next run in: {mins:02d}m {secs:02d}s")
 
     # ═══════════════════════════════════════════════════════════════
     # ACTIONS
@@ -444,6 +707,7 @@ class PublisherWidget(QWidget):
     def _on_scan_complete(self, files: list):
         self._set_running(False)
         self.refresh_gallery()
+        self._load_folder_tags()  # Refresh the folder tags editor
 
     def _on_upload(self):
         blog = self._get_selected_blog()
@@ -456,6 +720,10 @@ class PublisherWidget(QWidget):
 
         state = self.state_combo.currentData()
         caption = self.caption_input.toPlainText().strip() or None
+        use_npf = self.npf_cb.isChecked()
+        mature_override = self.mature_auto_combo.currentData()
+        mature_sub_options = self._get_mature_sub_options()
+        mature_label = self.mature_combo.currentData()
 
         ai_enabled = self.ai_enabled_cb.isChecked()
         self.cfg.ai_enabled = ai_enabled
@@ -467,8 +735,18 @@ class PublisherWidget(QWidget):
         if ai_enabled and not caption:
             self.log_to_all("INFO", "🤖 AI captions enabled — using Gemini")
 
+        if use_npf:
+            self.log_to_all("INFO", "📦 Using NPF content block format")
+
         self.worker = PublisherWorker(blog_name=blog)
-        self.worker.set_upload_all(state=state, caption=caption)
+        self.worker.set_upload_all(
+            state=state,
+            caption=caption,
+            use_npf=use_npf,
+            mature_override=mature_override,
+            mature_label=mature_label,
+            mature_sub_options=mature_sub_options,
+        )
         self.worker.log_message.connect(self.log_to_all)
         self.worker.progress_update.connect(
             lambda cur, tot: self.log_to_all("INFO", f"Progress: {cur}/{tot}")
@@ -492,12 +770,25 @@ class PublisherWidget(QWidget):
             return
 
         state = self.state_combo.currentData()
+        use_npf = self.npf_cb.isChecked()
+        mature_override = self.mature_auto_combo.currentData()
+        mature_label = self.mature_combo.currentData()
+        mature_sub_options = self._get_mature_sub_options()
 
         self._set_running(True)
         self.log_to_all("INFO", f"Uploading {len(items)} selected file(s)...")
+        if use_npf:
+            self.log_to_all("INFO", "📦 Using NPF content block format")
 
         self.worker = PublisherWorker(blog_name=blog)
-        self.worker.set_upload_selected(items=items, state=state)
+        self.worker.set_upload_selected(
+            items=items,
+            state=state,
+            use_npf=use_npf,
+            mature_override=mature_override,
+            mature_label=mature_label,
+            mature_sub_options=mature_sub_options,
+        )
         self.worker.log_message.connect(self.log_to_all)
         self.worker.progress_update.connect(
             lambda cur, tot: self.log_to_all("INFO", f"Progress: {cur}/{tot}")
@@ -521,15 +812,18 @@ class PublisherWidget(QWidget):
             QMessageBox.No,
         )
         if reply == QMessageBox.Yes:
-            db_path = Path(self._get_queue_path()).parent / "publisher.db"
-            db = PublisherDatabase(db_path)
-            db.init_tables()
-            db.clear_queue()
-            db.close()
-
-            self.queued_label.setText("0")
-            self.refresh_gallery()
-            self.log_to_all("INFO", "Queue cleared successfully.")
+            queue_dir = self._get_queue_path()
+            db_path = Path(queue_dir).resolve().parent / "publisher.db"
+            try:
+                db = PublisherDatabase(db_path)
+                db.init_tables()
+                db.clear_queue()
+                db.close()
+                self.queued_label.setText("0")
+                self.refresh_gallery()
+                self.log_to_all("INFO", "Queue cleared successfully.")
+            except Exception as e:
+                self.log_to_all("ERROR", f"Failed to clear queue: {e}")
 
     def _update_status(self, status: dict):
         self.queued_label.setText(str(status.get("queued", 0)))
