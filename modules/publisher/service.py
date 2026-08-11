@@ -5,17 +5,19 @@ Self-contained — creates its own database, no core file dependencies.
 """
 
 import hashlib
+import json
 import logging
 import os
 import shutil
 import time
 from pathlib import Path
-from typing import Optional, List, Tuple
+from typing import Optional, List, Tuple, Dict, Any
 
 from requests_oauthlib import OAuth1Session
 
 from core.config import get_config
 from .database import PublisherDatabase
+from .npf import NPFBuilder
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +35,8 @@ def hash_file(filepath: Path) -> str:
 
 class PublisherService:
     """Uploads images/videos from a queue folder to a Tumblr blog."""
+
+    DAILY_QUOTA_LIMIT = 20
 
     def __init__(self, blog_name: str, db_path: Optional[Path] = None):
         cfg = get_config()
@@ -68,6 +72,7 @@ class PublisherService:
 
         self._log_callback = None
         self._progress_callback = None
+        self._quota_callback = None
 
     def _log(self, level: str, message: str):
         log_func = getattr(logger, level.lower(), logger.info)
@@ -78,6 +83,10 @@ class PublisherService:
     def _progress(self, current: int, total: int):
         if self._progress_callback:
             self._progress_callback(current, total)
+
+    def _on_quota_used(self, count: int):
+        if self._quota_callback:
+            self._quota_callback(count)
 
     @property
     def is_ready(self) -> bool:
@@ -91,30 +100,65 @@ class PublisherService:
         return name
 
     def _get_full_path(self, file_path: str) -> Optional[Path]:
-        """
-        Get the full filesystem path for a database file_path.
-        file_path: relative path from queue root (e.g., "cars/img.jpg")
-        """
         full_path = self.queue_dir / file_path
         if full_path.exists():
             return full_path
         return None
 
     def _get_mature_label(self, subfolder: str, folder_tags: dict) -> str:
-        """Determine mature label from folder name or folder tags."""
-        # Check folder tags first (mature:adult or mature:safe)
         tags = folder_tags.get(subfolder, "")
         if "mature:adult" in tags:
             return "adult"
         if "mature:safe" in tags:
             return "safe"
-
-        # Check folder name
         adult_folders = ["adult", "nsfw", "mature", "spicy", "18plus", "xxx"]
         if subfolder.lower() in adult_folders:
             return "adult"
-
         return "safe"
+
+    def _get_mime_type(self, filepath: Path) -> str:
+        ext = filepath.suffix.lower()
+        mime_map = {
+            ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".png": "image/png", ".gif": "image/gif",
+            ".webp": "image/webp", ".bmp": "image/bmp",
+            ".mp4": "video/mp4", ".webm": "video/webm",
+            ".mov": "video/quicktime"
+        }
+        return mime_map.get(ext, "application/octet-stream")
+
+    # ═══════════════════════════════════════════════════════════════
+    # QUOTA TRACKING
+    # ═══════════════════════════════════════════════════════════════
+
+    def check_quota(self) -> Tuple[bool, int]:
+        date_str, count = self.db.get_quota()
+        from datetime import datetime
+        import pytz
+        pacific = pytz.timezone("America/Los_Angeles")
+        today = datetime.now(pacific).strftime("%Y-%m-%d")
+        if date_str != today:
+            self.db.reset_quota()
+            return True, self.DAILY_QUOTA_LIMIT
+        remaining = max(0, self.DAILY_QUOTA_LIMIT - count)
+        return remaining > 0, remaining
+
+    def increment_quota(self) -> int:
+        new_count = self.db.increment_quota()
+        self._on_quota_used(new_count)
+        return new_count
+
+    def get_quota_status(self) -> Tuple[int, int, int]:
+        date_str, count = self.db.get_quota()
+        from datetime import datetime
+        import pytz
+        pacific = pytz.timezone("America/Los_Angeles")
+        today = datetime.now(pacific).strftime("%Y-%m-%d")
+        if date_str != today:
+            return 0, self.DAILY_QUOTA_LIMIT, self.DAILY_QUOTA_LIMIT
+        used = count
+        remaining = max(0, self.DAILY_QUOTA_LIMIT - used)
+        return used, self.DAILY_QUOTA_LIMIT, remaining
 
     # ═══════════════════════════════════════════════════════════════
     # BLOG DISCOVERY
@@ -123,7 +167,6 @@ class PublisherService:
     def get_user_blogs(self) -> list:
         if not self.is_ready:
             return []
-
         try:
             import requests as req
             resp = self._oauth.get(f"{API_BASE}/user/info", timeout=30)
@@ -131,7 +174,6 @@ class PublisherService:
             data = resp.json()
             user = data.get("response", {}).get("user", {})
             blogs = []
-
             primary_name = user.get("name", "")
             if primary_name:
                 blogs.append({
@@ -139,7 +181,6 @@ class PublisherService:
                     "title": user.get("title", primary_name),
                     "primary": True,
                 })
-
             for blog in user.get("blogs", []):
                 name = blog.get("name", "")
                 if name and name != primary_name:
@@ -148,107 +189,71 @@ class PublisherService:
                         "title": blog.get("title", name),
                         "primary": False,
                     })
-
             return blogs
         except Exception as e:
             logger.error(f"Failed to fetch user blogs: {e}")
             return []
 
     # ═══════════════════════════════════════════════════════════════
-    # QUEUE SCANNING — STORE RELATIVE PATH + MATURE LABEL
+    # QUEUE SCANNING
     # ═══════════════════════════════════════════════════════════════
 
     def scan_queue(self) -> List[Tuple[Path, str, str]]:
         """
         Scan queue folder and subfolders.
         Returns list of (full_path, relative_path, mature_label).
-        Auto-creates folder tags for new subfolders.
         """
-        if not self.queue_dir.exists():
-            return []
-
-        found = []
+        valid_extensions = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".mp4", ".webm", ".mov"}
+        discovered_files = []
+        
         folder_tags = self.db.get_folder_tags()
-        existing_folders = set(folder_tags.keys())
-        new_folders = []
 
-        # ── Scan for new folders ──────────────────────────────────────
-        for root, dirs, files in os.walk(self.queue_dir):
-            for dirname in dirs:
-                # Get the subfolder name (first level only)
-                rel_path = Path(root).relative_to(self.queue_dir)
-                if rel_path == Path("."):
-                    subfolder = dirname
-                else:
-                    subfolder = str(rel_path / dirname)
-                
-                # Skip if already in database
-                if subfolder in existing_folders:
+        for root, _, files in os.walk(self.queue_dir):
+            for file in files:
+                full_path = Path(root) / file
+                if full_path.suffix.lower() not in valid_extensions:
                     continue
                 
-                # Skip if it's _general or hidden
-                if subfolder.startswith("_") or subfolder.startswith("."):
+                try:
+                    rel_path = full_path.relative_to(self.queue_dir)
+                except ValueError:
                     continue
                 
-                # Auto-create tag
-                auto_tag = subfolder.lower().replace("_", " ").replace("-", " ")
-                self.db.set_folder_tags(subfolder, auto_tag)
-                new_folders.append(subfolder)
-                self._log("INFO", f"🆕 Auto-tag created: {subfolder} → {auto_tag}")
-
-        if new_folders:
-            self._log("INFO", f"📝 {len(new_folders)} new folder(s) auto-tagged. Review in Folder Auto-Tags section.")
-
-        # ── Continue with normal scan ──────────────────────────────────
-        for root, dirs, files in os.walk(self.queue_dir):
-            for fname in sorted(files):
-                filepath = Path(root) / fname
-                if not filepath.is_file():
-                    continue
-
-                if fname.startswith('.') or filepath.suffix.lower() not in (
-                    '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp',
-                    '.mp4', '.webm', '.mov',
-                ):
-                    continue
-
-                filehash = hash_file(filepath)
-                if self.db.is_file_queued(filehash):
-                    continue
-
-                # Store relative path from queue root
-                relative_path = str(filepath.relative_to(self.queue_dir))
-                subfolder = relative_path.split("/")[0] if "/" in relative_path else "_general"
+                parts = rel_path.parts
+                subfolder = parts[0] if len(parts) > 1 else ""
                 mature_label = self._get_mature_label(subfolder, folder_tags)
+                
+                discovered_files.append((full_path, str(rel_path), mature_label))
+                
+        return discovered_files
 
-                found.append((filepath, relative_path, mature_label))
-
-        return found
+    # ═══════════════════════════════════════════════════════════════
+    # REGISTER FILES
+    # ═══════════════════════════════════════════════════════════════
 
     def register_files(self, files: List[Tuple[Path, str, str]]) -> int:
-        """
-        Register new files with their relative paths, auto-tags, and mature label.
-        files: list of (full_path, relative_path, mature_label)
-        """
         count = 0
         folder_tags = self.db.get_folder_tags()
+        auto_apply = self.db.get_setting("auto_apply_tags", "true") == "true"
 
         for filepath, rel_path, mature_label in files:
             try:
                 filehash = hash_file(filepath)
                 if not self.db.is_file_queued(filehash):
-                    # Extract subfolder from relative path
                     parts = Path(rel_path).parts
                     subfolder = "_general" if len(parts) == 1 else parts[0]
                     raw_tags = folder_tags.get(subfolder, "")
                     
-                    # ── STRIP mature:xxx FROM TAGS ─────────────
                     clean_tags = []
                     for tag in raw_tags.split(","):
                         tag = tag.strip()
                         if tag and not tag.startswith("mature:"):
                             clean_tags.append(tag)
-                    clean_tags_str = ", ".join(clean_tags)
+                    
+                    if auto_apply:
+                        clean_tags_str = ", ".join(clean_tags)
+                    else:
+                        clean_tags_str = ""
 
                     self.db.register_upload(rel_path, filehash, tags=clean_tags_str, mature_label=mature_label)
                     count += 1
@@ -267,6 +272,11 @@ class PublisherService:
     def generate_caption(self, filepath: str) -> Optional[str]:
         cfg = get_config()
         if not cfg.ai_enabled or not cfg.has_gemini_key:
+            return None
+
+        available, remaining = self.check_quota()
+        if not available:
+            self._log("WARNING", f"⚠️ Daily Gemini quota reached ({self.DAILY_QUOTA_LIMIT}/20). AI captions disabled for today.")
             return None
 
         api_key = cfg.ai_gemini_api_key
@@ -290,6 +300,10 @@ class PublisherService:
                     caption = response.text.strip().replace('"', "")
                     if len(caption) > 300:
                         caption = caption[:297] + "..."
+                    
+                    self.increment_quota()
+                    new_used, _, new_remaining = self.get_quota_status()
+                    self._log("INFO", f"📊 Gemini quota: {new_used}/{self.DAILY_QUOTA_LIMIT} used ({new_remaining} remaining)")
                     return caption
 
                 if attempt < 2:
@@ -306,7 +320,92 @@ class PublisherService:
         return None
 
     # ═══════════════════════════════════════════════════════════════
-    # UPLOAD METHODS
+    # NPF POSTING ENGINE — FIXED (indentation corrected)
+    # ═══════════════════════════════════════════════════════════════
+
+    def post_npf(self, builder: NPFBuilder, media_files: Optional[Dict[str, str]] = None) -> bool:
+        """
+        Post an NPF post to Tumblr with optional inline media.
+        Cleans payload inline arrays to prevent API 400 / 8001 Bad Request errors.
+        """
+        if not self.is_ready:
+            self._log("ERROR", "Publisher not ready — check API keys.")
+            return False
+
+        raw_payload = builder.build()
+        
+        # ── FIX: Clean image/video blocks to follow strict NPF inline spec ──
+        cleaned_blocks = []
+        blocks_source = raw_payload.get("blocks", []) if isinstance(raw_payload, dict) else raw_payload
+        
+        for block in blocks_source:
+            b_type = block.get("type")
+            if b_type in ("image", "video") and "media" in block:
+                media_data = block["media"]
+                
+                # 🍏 FIX: Explicitly extract the first object from the list
+                if isinstance(media_data, list) and len(media_data) > 0:
+                    media_data = media_data[0]
+                
+                # Strip out explicit content types and clean down to raw upload token identifier
+                if isinstance(media_data, dict) and "identifier" in media_data:
+                    cleaned_blocks.append({
+                        "type": b_type,
+                        "media": {
+                            "identifier": media_data["identifier"]
+                        }
+                    })
+                    continue
+            
+            cleaned_blocks.append(block)
+
+        # Re-wrap the cleaned structural array
+        final_payload = {"blocks": cleaned_blocks}
+        if isinstance(raw_payload, dict) and "tags" in raw_payload:
+            final_payload["tags"] = raw_payload["tags"]
+
+        self._log("INFO", f"📝 Cleaned NPF Payload fields: {json.dumps(final_payload)}")
+
+        blog = self._clean_blog_name()
+        url = f"{API_BASE}/blog/{blog}/posts"
+
+        opened_files = []
+        try:
+            if media_files:
+                # ── Prepare multipart parameters ─────────────────────
+                data = {"json": json.dumps(final_payload)}
+                files = {}
+                
+                for identifier, filepath in media_files.items():
+                    fp = Path(filepath)
+                    if not fp.is_file():
+                        self._log("ERROR", f"Attached file missing: {fp}")
+                        continue
+                    fh = open(fp, "rb")
+                    opened_files.append(fh)
+                    files[identifier] = (fp.name, fh, self._get_mime_type(fp))
+                
+                resp = self._oauth.post(url, data=data, files=files, timeout=120)
+            else:
+                # ── Pure Text Fallback ────────────────────────────────
+                resp = self._oauth.post(url, json=final_payload, timeout=60)
+
+            if resp.status_code in (201, 200):
+                self._log("INFO", "✅ NPF post published successfully.")
+                return True
+            else:
+                self._log("ERROR", f"NPF post failed: HTTP {resp.status_code} — {resp.text[:200]}")
+                return False
+                
+        except Exception as e:
+            self._log("ERROR", f"NPF post failed execution: {e}")
+            return False
+        finally:
+            for fh in opened_files:
+                fh.close()
+
+    # ═══════════════════════════════════════════════════════════════
+    # LEGACY UPLOAD METHODS (for queue-based uploads)
     # ═══════════════════════════════════════════════════════════════
 
     def _upload_legacy(self, filepath: str, state: str, caption: str, tags: list = None) -> bool:
@@ -366,7 +465,6 @@ class PublisherService:
                     "caption": caption or "",
                     "tags": ",".join(tags) if tags else "",
                 }
-                # Add content label if mature
                 if mature_label == "adult":
                     content_item = {"type": "video", "label": "adult"}
                     if mature_sub_options:
@@ -422,7 +520,7 @@ class PublisherService:
             return self._upload_legacy(filepath, state, caption, tags)
 
     # ═══════════════════════════════════════════════════════════════
-    # UPLOAD ALL
+    # UPLOAD ALL (Queue-based)
     # ═══════════════════════════════════════════════════════════════
 
     def upload_all(
@@ -435,13 +533,6 @@ class PublisherService:
         mature_label: str = "safe",
         mature_sub_options: list = None,
     ) -> int:
-        """
-        Upload all queued files.
-
-        mature_override: "auto", "safe", "adult"
-        mature_label: "safe", "adult" (from Content Labels dropdown)
-        mature_sub_options: list of sub-labels ["drugs", "violence", "sexual"]
-        """
         if not self.is_ready:
             self._log("ERROR", "Publisher not ready — check API keys.")
             return 0
@@ -455,14 +546,18 @@ class PublisherService:
         use_ai = not caption and cfg.ai_enabled and cfg.has_gemini_key
 
         if use_ai:
-            self._log("INFO", "🤖 Gemini AI captions enabled — generating per image...")
+            available, remaining = self.check_quota()
+            if not available:
+                self._log("WARNING", f"⚠️ Daily Gemini quota reached ({self.DAILY_QUOTA_LIMIT}/20). AI captions disabled for today.")
+                use_ai = False
+            else:
+                self._log("INFO", f"🤖 Gemini AI captions enabled ({remaining} of {self.DAILY_QUOTA_LIMIT} remaining today)")
 
         total = len(rows)
         self._log("INFO", f"Uploading {total} file(s) to {self.blog_name}...")
         if use_npf:
             self._log("INFO", "📦 Using NPF content block format")
 
-        # Apply content label from UI if set to Mature
         final_mature_label = mature_label
         final_mature_sub_options = mature_sub_options or []
 
@@ -473,21 +568,19 @@ class PublisherService:
                 self._log("INFO", "Upload aborted by user.")
                 break
 
-            row_id = row[0]           # id
-            rel_path = row[1]         # relative path from queue root
+            row_id = row[0]
+            rel_path = row[1]
             stored_caption = row[2] if len(row) > 2 else ""
             stored_tags = row[3] if len(row) > 3 else ""
             stored_mature = row[4] if len(row) > 4 else "safe"
 
-            # Determine mature label (override > stored > auto)
             if mature_override == "safe":
                 mature_to_use = "safe"
             elif mature_override == "adult":
                 mature_to_use = "adult"
-            else:  # "auto"
+            else:
                 mature_to_use = stored_mature
 
-            # Get the full filesystem path
             filepath = self._get_full_path(rel_path)
             if filepath is None:
                 self._log("WARNING", f"  [skipped] {rel_path} — file not found.")
@@ -496,8 +589,8 @@ class PublisherService:
             filename = Path(rel_path).name
 
             img_caption = caption or stored_caption
+
             if use_ai and not img_caption:
-                # Skip AI caption for videos (Gemini can't read them)
                 if filepath.suffix.lower() in (".mp4", ".webm", ".mov"):
                     self._log("INFO", f"  🎬 Video detected — skipping AI caption for {filename}")
                 else:
@@ -505,6 +598,8 @@ class PublisherService:
                     img_caption = self.generate_caption(str(filepath))
                     if img_caption:
                         self._log("INFO", f"  📝 Caption: {img_caption}")
+                    else:
+                        self._log("WARNING", f"  ⚠️ No caption generated for {filename}")
 
             tags_list = None
             if stored_tags:
@@ -530,11 +625,17 @@ class PublisherService:
                 )
 
             if ok:
-                # Move the file to uploaded, preserving the relative path
                 dest = self.uploaded_dir / rel_path
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(filepath), str(dest))
                 self.db.mark_uploaded(rel_path)
+                
+                if img_caption:
+                    self.db.update_caption(rel_path, img_caption)
+                    self._log("INFO", f"📝 Caption saved to DB for {rel_path}")
+                else:
+                    self._log("WARNING", f"⚠️ No caption to save for {rel_path}")
+                
                 mature_info = f" [mature: {mature_to_use}]" if mature_to_use != "safe" else ""
                 if final_mature_sub_options and mature_to_use == "adult":
                     mature_info += f" [sub: {', '.join(final_mature_sub_options)}]"
@@ -558,10 +659,6 @@ class PublisherService:
         mature_label: str = "safe",
         mature_sub_options: list = None,
     ) -> int:
-        """
-        Upload selected files with per-file captions and tags.
-        items: list of (rel_path, caption, tags)
-        """
         if not self.is_ready:
             self._log("ERROR", "Publisher not ready — check API keys.")
             return 0
@@ -586,13 +683,11 @@ class PublisherService:
             try:
                 tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else None
 
-                # Determine mature label (override > stored > auto)
                 if mature_override == "safe":
                     mature_to_use = "safe"
                 elif mature_override == "adult":
                     mature_to_use = "adult"
                 else:
-                    # Try to get from database
                     mature_to_use = "safe"
 
                 if use_npf:
@@ -618,6 +713,14 @@ class PublisherService:
                     dest = self.uploaded_dir / rel_path
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(filepath), str(dest))
+                    self.db.mark_uploaded(rel_path)
+                    
+                    if caption:
+                        self.db.update_caption(rel_path, caption)
+                        self._log("INFO", f"📝 Caption saved to DB for {rel_path}")
+                    else:
+                        self._log("WARNING", f"⚠️ No caption to save for {rel_path}")
+                    
                     mature_info = f" [mature: {mature_to_use}]" if mature_to_use != "safe" else ""
                     if final_mature_sub_options and mature_to_use == "adult":
                         mature_info += f" [sub: {', '.join(final_mature_sub_options)}]"

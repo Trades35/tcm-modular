@@ -44,6 +44,11 @@ class TextWidget(QWidget):
 
         controls.addStretch()
 
+        # ── Status label ──────────────────────────────────────────
+        self.status_label = QLabel("Ready")
+        self.status_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
+        controls.addWidget(self.status_label)
+
         self.count_label = QLabel("")
         self.count_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
         controls.addWidget(self.count_label)
@@ -93,9 +98,18 @@ class TextWidget(QWidget):
 
     def refresh(self):
         """Reload text file list."""
+        self.file_list.clear()
+        self.content_view.clear()
+
+        # ── Update status ──────────────────────────────────────────
+        self.status_label.setText("⏳ Loading text files...")
+        self.status_label.setStyleSheet("color: #f9e2af; font-size: 12px;")
+
         if not self._text_dir or not self._text_dir.exists():
             self.dir_label.setText("No text directory found")
             self.count_label.setText("")
+            self.status_label.setText("📭 No text directory found")
+            self.status_label.setStyleSheet("color: #6c7086; font-size: 12px;")
             return
 
         text_files = sorted(
@@ -107,7 +121,14 @@ class TextWidget(QWidget):
         self._files = text_files
         self.count_label.setText(f"{len(text_files)} files")
 
-        self.file_list.clear()
+        if not text_files:
+            self.status_label.setText("📭 No text files found")
+            self.status_label.setStyleSheet("color: #6c7086; font-size: 12px;")
+            return
+
+        self.status_label.setText(f"✅ Displaying {len(text_files)} text files")
+        self.status_label.setStyleSheet("color: #a6e3a1; font-size: 12px;")
+
         for fp in text_files:
             item = QListWidgetItem(fp.stem)
             item.setData(Qt.ItemDataRole.UserRole, str(fp))

@@ -51,6 +51,12 @@ class VideosWidget(QWidget):
         self.dir_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
         controls.addWidget(self.dir_label)
         controls.addStretch()
+
+        # ── Status label ──────────────────────────────────────────
+        self.status_label = QLabel("Ready")
+        self.status_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
+        controls.addWidget(self.status_label)
+
         self.count_label = QLabel("")
         self.count_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
         controls.addWidget(self.count_label)
@@ -144,9 +150,15 @@ class VideosWidget(QWidget):
         self._current_file = None
         self._set_buttons_enabled(False)
 
+        # ── Update status ──────────────────────────────────────────
+        self.status_label.setText("⏳ Loading videos...")
+        self.status_label.setStyleSheet("color: #f9e2af; font-size: 12px;")
+
         if not self._videos_dir or not self._videos_dir.exists():
             self.dir_label.setText("No videos directory found")
             self.count_label.setText("")
+            self.status_label.setText("📭 No videos directory found")
+            self.status_label.setStyleSheet("color: #6c7086; font-size: 12px;")
             return
 
         video_files = sorted(
@@ -160,7 +172,12 @@ class VideosWidget(QWidget):
         self.count_label.setText(f"{len(video_files)} videos")
 
         if not video_files:
+            self.status_label.setText("📭 No videos found")
+            self.status_label.setStyleSheet("color: #6c7086; font-size: 12px;")
             return
+
+        self.status_label.setText(f"✅ Displaying {len(video_files)} videos")
+        self.status_label.setStyleSheet("color: #a6e3a1; font-size: 12px;")
 
         for fp in video_files[:500]:
             item = QListWidgetItem(os.path.basename(fp.stem))
@@ -426,5 +443,5 @@ class VideosWidget(QWidget):
             "Videos (*.mp4 *.webm *.mov)"
         )
         if dest:
-            import shutil
+            import shutil            
             shutil.copy2(source, dest)

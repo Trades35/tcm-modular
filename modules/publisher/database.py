@@ -100,11 +100,31 @@ class PublisherDatabase:
             )
         """)
         
+        # Settings table
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS publisher_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        """)
+        
+        # ── Quota tracking table ──────────────────────────────
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS quota_tracking (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                date TEXT NOT NULL,
+                count INTEGER DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_publisher_queue_hash ON publisher_queue(file_hash)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_publisher_queue_status ON publisher_queue(status)")
         
         self.conn.commit()
         self._ensure_default_folder_tags()
+        self._ensure_default_settings()
+        self._ensure_quota_record()
 
     def _ensure_default_folder_tags(self):
         cursor = self.conn.cursor()
@@ -112,6 +132,133 @@ class PublisherDatabase:
             "INSERT OR IGNORE INTO publisher_folder_tags (folder_name, tags) VALUES (?, ?)",
             ("_general", "")
         )
+        self.conn.commit()
+
+    def _ensure_default_settings(self):
+        """Ensure default settings exist."""
+        cursor = self.conn.cursor()
+        defaults = [
+            ("auto_detect_folders", "true"),
+            ("auto_apply_tags", "true"),
+        ]
+        for key, value in defaults:
+            cursor.execute(
+                "INSERT OR IGNORE INTO publisher_settings (key, value) VALUES (?, ?)",
+                (key, value)
+            )
+        self.conn.commit()
+
+    def _ensure_quota_record(self):
+        """Ensure a quota record exists for today."""
+        from datetime import datetime
+        import pytz
+        
+        pacific = pytz.timezone("America/Los_Angeles")
+        today = datetime.now(pacific).strftime("%Y-%m-%d")
+        
+        cursor = self.conn.cursor()
+        cursor.execute(
+            "INSERT OR IGNORE INTO quota_tracking (id, date, count) VALUES (1, ?, 0)",
+            (today,)
+        )
+        self.conn.commit()
+
+    # ═══════════════════════════════════════════════════════════════
+    # SETTINGS
+    # ═══════════════════════════════════════════════════════════════
+
+    def get_setting(self, key: str, default: str = "true") -> str:
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT value FROM publisher_settings WHERE key = ?", (key,))
+        row = cursor.fetchone()
+        return row[0] if row else default
+
+    def set_setting(self, key: str, value: str):
+        cursor = self.conn.cursor()
+        cursor.execute("""
+            INSERT OR REPLACE INTO publisher_settings (key, value)
+            VALUES (?, ?)
+        """, (key, value))
+        self.conn.commit()
+
+    # ═══════════════════════════════════════════════════════════════
+    # QUOTA TRACKING
+    # ═══════════════════════════════════════════════════════════════
+
+    def get_quota(self) -> Tuple[str, int]:
+        """
+        Get the current quota date and count.
+        Returns (date, count) or (None, 0) if no record exists.
+        """
+        from datetime import datetime
+        import pytz
+        
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT date, count FROM quota_tracking WHERE id = 1")
+        row = cursor.fetchone()
+        
+        if row is None:
+            # Create a new record for today
+            pacific = pytz.timezone("America/Los_Angeles")
+            today = datetime.now(pacific).strftime("%Y-%m-%d")
+            cursor.execute(
+                "INSERT INTO quota_tracking (id, date, count) VALUES (1, ?, 0)",
+                (today,)
+            )
+            self.conn.commit()
+            return today, 0
+        
+        return row[0], row[1]
+
+    def increment_quota(self) -> int:
+        """
+        Increment the quota count by 1.
+        Returns the new count.
+        """
+        from datetime import datetime
+        import pytz
+        
+        pacific = pytz.timezone("America/Los_Angeles")
+        today = datetime.now(pacific).strftime("%Y-%m-%d")
+        
+        cursor = self.conn.cursor()
+        
+        # Check if the date has changed (new day)
+        cursor.execute("SELECT date, count FROM quota_tracking WHERE id = 1")
+        row = cursor.fetchone()
+        
+        if row is None or row[0] != today:
+            # New day — reset count to 1
+            cursor.execute("""
+                INSERT OR REPLACE INTO quota_tracking (id, date, count, updated_at)
+                VALUES (1, ?, 1, CURRENT_TIMESTAMP)
+            """, (today,))
+            new_count = 1
+        else:
+            # Same day — increment
+            new_count = row[1] + 1
+            cursor.execute("""
+                UPDATE quota_tracking
+                SET count = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = 1
+            """, (new_count,))
+        
+        self.conn.commit()
+        return new_count
+
+    def reset_quota(self) -> None:
+        """Reset quota count to 0 for today."""
+        from datetime import datetime
+        import pytz
+        
+        pacific = pytz.timezone("America/Los_Angeles")
+        today = datetime.now(pacific).strftime("%Y-%m-%d")
+        
+        cursor = self.conn.cursor()
+        cursor.execute("""
+            INSERT OR REPLACE INTO quota_tracking (id, date, count, updated_at)
+            VALUES (1, ?, 0, CURRENT_TIMESTAMP)
+        """, (today,))
         self.conn.commit()
 
     # ═══════════════════════════════════════════════════════════════
@@ -137,6 +284,17 @@ class PublisherDatabase:
             FROM publisher_queue
             WHERE status = 'queued'
             ORDER BY created_at
+        """)
+        return cursor.fetchall()
+
+    def get_uploaded_files(self) -> List[tuple]:
+        """Get all uploaded files with their captions."""
+        cursor = self.conn.cursor()
+        cursor.execute("""
+            SELECT id, file_path, caption, tags, uploaded_at
+            FROM publisher_queue
+            WHERE status = 'uploaded'
+            ORDER BY uploaded_at DESC
         """)
         return cursor.fetchall()
 
@@ -183,6 +341,20 @@ class PublisherDatabase:
         return status
 
     # ═══════════════════════════════════════════════════════════════
+    # CAPTION UPDATE
+    # ═══════════════════════════════════════════════════════════════
+
+    def update_caption(self, file_path: str, caption: str):
+        """Update the caption for an uploaded file."""
+        cursor = self.conn.cursor()
+        cursor.execute("""
+            UPDATE publisher_queue
+            SET caption = ?
+            WHERE file_path = ?
+        """, (caption, file_path))
+        self.conn.commit()
+
+    # ═══════════════════════════════════════════════════════════════
     # MIGRATION — Fix stale entries (filename-only → full path)
     # ═══════════════════════════════════════════════════════════════
 
@@ -226,7 +398,7 @@ class PublisherDatabase:
         return count
 
     # ═══════════════════════════════════════════════════════════════
-    # FOLDER TAGS — FIXED
+    # FOLDER TAGS
     # ═══════════════════════════════════════════════════════════════
 
     def set_folder_tags(self, folder_name_or_dict, tags: str = None) -> None:

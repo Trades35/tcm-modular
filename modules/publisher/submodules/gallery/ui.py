@@ -1,7 +1,8 @@
 """
-Gallery panel — thumbnail grid with inline caption/tags editor.
-Split layout: thumbnails on left, editor on right.
-Supports both images and videos, scans subfolders recursively.
+Gallery sub-module for the Publisher.
+Thumbnail grid with inline caption/tags editor and selective upload.
+Supports drag-and-drop for images and videos.
+Embeddable version — works inside the Automated System tab.
 """
 
 import os
@@ -117,9 +118,14 @@ class GalleryPanel(QWidget):
     """
     Gallery with inline queue management.
     Left: scrollable thumbnail grid. Right: caption/tags editor + upload.
+    Supports drag-and-drop for images and videos.
+    Embeddable version — can be placed inside any container.
     """
 
     upload_requested = Signal(list)
+
+    IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
+    VIDEO_EXTS = {".mp4", ".webm", ".mov"}
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -127,7 +133,17 @@ class GalleryPanel(QWidget):
         self._thumbnails = []
         self._file_metadata = {}
         self._selected_file = None
+
+        # ── Enable drag-and-drop on the panel ──────────────────
+        self.setAcceptDrops(True)
         self._setup_ui()
+        self._disable_child_drops()
+
+    def _disable_child_drops(self):
+        """Prevent child widgets from intercepting drops."""
+        for w in (self.caption_edit, self.tags_edit,
+                  self.bulk_caption_edit, self.bulk_tags_edit):
+            w.setAcceptDrops(False)
 
     def _setup_ui(self):
         outer = QVBoxLayout(self)
@@ -293,6 +309,41 @@ class GalleryPanel(QWidget):
         outer.addWidget(container)
 
     # ═══════════════════════════════════════════════════════════════
+    # DRAG AND DROP
+    # ═══════════════════════════════════════════════════════════════
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        if not event.mimeData().hasUrls():
+            return
+
+        all_exts = self.IMAGE_EXTS | self.VIDEO_EXTS
+        dropped = []
+        for url in event.mimeData().urls():
+            if not url.isLocalFile():
+                continue
+            fp = Path(url.toLocalFile())
+            if fp.is_dir():
+                for root, _, filenames in os.walk(fp):
+                    for fname in filenames:
+                        f2 = Path(root) / fname
+                        if f2.suffix.lower() in all_exts:
+                            dropped.append(f2)
+            elif fp.suffix.lower() in all_exts:
+                dropped.append(fp)
+
+        if dropped:
+            self._add_files(dropped)
+        event.acceptProposedAction()
+
+    # ═══════════════════════════════════════════════════════════════
     # PUBLIC
     # ═══════════════════════════════════════════════════════════════
 
@@ -307,34 +358,39 @@ class GalleryPanel(QWidget):
         if not qdir.exists():
             return
 
-        image_extensions = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
-        video_extensions = {".mp4", ".webm", ".mov"}
-        all_extensions = image_extensions | video_extensions
+        all_exts = self.IMAGE_EXTS | self.VIDEO_EXTS
 
-        # Recursively scan all subfolders
         files = []
         for root, dirs, filenames in os.walk(qdir):
             for fname in filenames:
                 fp = Path(root) / fname
-                if fp.is_file() and fp.suffix.lower() in all_extensions:
+                if fp.is_file() and fp.suffix.lower() in all_exts:
                     files.append(fp)
 
         files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
 
+        if files:
+            self._add_files(files)
+
+    def _add_files(self, files):
+        """Add thumbnails for the given files without clearing existing ones."""
         columns = 4
-        for i, fp in enumerate(files):
+        start_index = len(self._thumbnails)
+        for i, fp in enumerate(files, start=start_index):
             filepath = str(fp)
-            is_video = fp.suffix.lower() in video_extensions
+            if filepath in self._file_metadata:
+                continue  # already present
+            is_video = fp.suffix.lower() in self.VIDEO_EXTS
             thumb = _ThumbnailFrame(filepath, is_video=is_video)
             thumb.clicked.connect(self._on_thumbnail_clicked)
             self._thumbnails.append(thumb)
-
-            if filepath not in self._file_metadata:
-                self._file_metadata[filepath] = {"caption": "", "tags": ""}
+            self._file_metadata[filepath] = {"caption": "", "tags": ""}
 
             row = i // columns
             col = i % columns
             self.grid.addWidget(thumb, row, col)
+
+        self._update_selected_count()
 
     def clear(self):
         """Remove all thumbnails and reset state."""
@@ -392,7 +448,6 @@ class GalleryPanel(QWidget):
         fp = Path(filepath)
         self.file_name_label.setText(fp.name)
 
-        # Show file type
         if fp.suffix.lower() in (".mp4", ".webm", ".mov"):
             self.file_type_label.setText("🎬 Video file — captions/tags optional")
         else:

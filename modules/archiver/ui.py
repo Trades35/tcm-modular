@@ -52,7 +52,6 @@ class ArchiverWidget(QWidget):
         self._load_sub_modules()
 
         # ── FIX: Force initial profile load after sub-modules are loaded ──
-        # This ensures Gallery, Videos, etc. show data on first launch
         current_profile = self.profile_combo.currentText()
         if current_profile and current_profile != "No profiles — add in Archiver":
             self._on_profile_changed(current_profile)
@@ -343,7 +342,6 @@ class ArchiverWidget(QWidget):
             self._update_output_label()
 
     def _on_profile_changed(self, name: str):
-        """Called when the user selects a different blog profile."""
         self._save_last_profile(name)
         profile = self.cfg.get_profile(name)
         if profile:
@@ -355,7 +353,6 @@ class ArchiverWidget(QWidget):
         for _, _, widget, _ in self._sub_tabs:
             if hasattr(widget, "on_profile_changed"):
                 widget.on_profile_changed(name)
-            # Also force a refresh if the widget has a refresh method
             if hasattr(widget, "refresh"):
                 widget.refresh()
 
@@ -622,6 +619,8 @@ class ArchiverWidget(QWidget):
         self._set_running(False)
         self.log_to_all("INFO", "✅ Download finished.")
         emit("archiver.download_complete", {"blog": self.profile_combo.currentText()})
+        
+        # ── Force refresh all sub-modules ──────────────────────────
         for _, _, widget, _ in self._sub_tabs:
             if hasattr(widget, "refresh"):
                 widget.refresh()
@@ -712,7 +711,7 @@ class ArchiverWidget(QWidget):
         self._load_profiles()
         self._restore_last_profile()
 
-        # ── FIX: Force refresh when tab becomes visible ────────
+        # ── Force refresh when tab becomes visible ────────────────
         current_profile = self.profile_combo.currentText()
         if current_profile and current_profile != "No profiles — add in Archiver":
             self._on_profile_changed(current_profile)

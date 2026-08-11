@@ -28,7 +28,6 @@ from PIL import Image
 from PIL.ImageQt import ImageQt
 
 
-
 THUMB_SIZE = 64
 PREVIEW_SIZE = (500, 400)
 
@@ -56,6 +55,12 @@ class GalleryWidget(QWidget):
         self.dir_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
         controls.addWidget(self.dir_label)
         controls.addStretch()
+
+        # ── Status label ──────────────────────────────────────────
+        self.status_label = QLabel("Ready")
+        self.status_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
+        controls.addWidget(self.status_label)
+
         self.count_label = QLabel("")
         self.count_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
         controls.addWidget(self.count_label)
@@ -148,9 +153,15 @@ class GalleryWidget(QWidget):
         self._current_file = None
         self._set_buttons_enabled(False)
 
+        # ── Update status ──────────────────────────────────────────
+        self.status_label.setText("⏳ Loading gallery...")
+        self.status_label.setStyleSheet("color: #f9e2af; font-size: 12px;")
+
         if not self._images_dir or not self._images_dir.exists():
             self.dir_label.setText("No images directory found")
             self.count_label.setText("")
+            self.status_label.setText("📭 No images directory found")
+            self.status_label.setStyleSheet("color: #6c7086; font-size: 12px;")
             return
 
         image_files = sorted(
@@ -164,7 +175,12 @@ class GalleryWidget(QWidget):
         self.count_label.setText(f"{len(image_files)} images")
 
         if not image_files:
+            self.status_label.setText("📭 No images found")
+            self.status_label.setStyleSheet("color: #6c7086; font-size: 12px;")
             return
+
+        self.status_label.setText(f"✅ Displaying {len(image_files)} images")
+        self.status_label.setStyleSheet("color: #a6e3a1; font-size: 12px;")
 
         for fp in image_files[:500]:
             item = QListWidgetItem(os.path.basename(fp.stem))
