@@ -1,7 +1,5 @@
 # 📄 Updated README.md — For End Users (Not Developers)
 
-You're absolutely right — you already have the executables built. Most people just want to **download and run** the app, not build it from source.
-
 Here's a **user-focused README**:
 
 ---
