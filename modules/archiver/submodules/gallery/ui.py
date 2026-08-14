@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QSize, Signal
-from PySide6.QtGui import QPixmap, QAction, QCursor, QIcon
+from PySide6.QtGui import QPixmap, QCursor, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -35,6 +35,8 @@ PREVIEW_SIZE = (500, 400)
 class GalleryWidget(QWidget):
     """Gallery tab with thumbnail list and database-backed details panel."""
 
+    post_selected = Signal(str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._images_dir = None
@@ -56,7 +58,6 @@ class GalleryWidget(QWidget):
         controls.addWidget(self.dir_label)
         controls.addStretch()
 
-        # ── Status label ──────────────────────────────────────────
         self.status_label = QLabel("Ready")
         self.status_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
         controls.addWidget(self.status_label)
@@ -64,9 +65,11 @@ class GalleryWidget(QWidget):
         self.count_label = QLabel("")
         self.count_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
         controls.addWidget(self.count_label)
+
         refresh_btn = QPushButton("🔄 Refresh")
         refresh_btn.clicked.connect(self.refresh)
         controls.addWidget(refresh_btn)
+
         layout.addLayout(controls)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -128,10 +131,6 @@ class GalleryWidget(QWidget):
         layout.addWidget(splitter, stretch=1)
         self._set_buttons_enabled(False)
 
-    # ═══════════════════════════════════════════════════════════════
-    # PUBLIC
-    # ═══════════════════════════════════════════════════════════════
-
     def set_archiver(self, archiver):
         self._archiver = archiver
 
@@ -145,6 +144,11 @@ class GalleryWidget(QWidget):
                 self.dir_label.setText(str(self._images_dir))
                 self.refresh()
 
+    def get_selected_post_id(self) -> str:
+        if self._current_file:
+            return os.path.basename(self._current_file).split("_")[0]
+        return None
+
     def refresh(self):
         self.file_list.clear()
         self.preview_label.setText("Select an image")
@@ -153,7 +157,6 @@ class GalleryWidget(QWidget):
         self._current_file = None
         self._set_buttons_enabled(False)
 
-        # ── Update status ──────────────────────────────────────────
         self.status_label.setText("⏳ Loading gallery...")
         self.status_label.setStyleSheet("color: #f9e2af; font-size: 12px;")
 
@@ -198,12 +201,17 @@ class GalleryWidget(QWidget):
         if not current:
             self._set_buttons_enabled(False)
             return
+
         filepath = current.data(Qt.ItemDataRole.UserRole)
         if not filepath or not os.path.exists(filepath):
             self._set_buttons_enabled(False)
             return
+
         self._current_file = filepath
         self._set_buttons_enabled(True)
+
+        post_id = os.path.basename(filepath).split("_")[0]
+        self.post_selected.emit(post_id)
 
         try:
             img = Image.open(filepath)
@@ -217,7 +225,6 @@ class GalleryWidget(QWidget):
                 "background-color: #11111b; border-radius: 6px; color: #f38ba8; font-size: 14px;"
             )
 
-        post_id = os.path.basename(filepath).split("_")[0]
         lines = self._build_info_lines(filepath, post_id)
         self.info_edit.setText("\n".join(lines))
 
@@ -242,7 +249,6 @@ class GalleryWidget(QWidget):
         lines.append(f"📐 Dimensions: {dims}")
         lines.append(f"💾 Size: {size_str}")
 
-        # ── Database ────────────────────────────────────────────
         db_url = ""
         db_tags = ""
         db_title = ""
@@ -288,36 +294,13 @@ class GalleryWidget(QWidget):
                 if proc_row and proc_row["post_date"]:
                     db_posted = proc_row["post_date"]
 
-                # Check for reposts
-                c.execute(
-                    "SELECT content_hash FROM downloaded_images WHERE filename = ?",
-                    (os.path.basename(filepath),),
-                )
-                hash_row = c.fetchone()
-                if hash_row and hash_row["content_hash"]:
-                    c.execute(
-                        "SELECT post_id, filename FROM downloaded_images "
-                        "WHERE content_hash = ? AND filename != ?",
-                        (hash_row["content_hash"], os.path.basename(filepath)),
-                    )
-                    dupes = c.fetchall()
-                    if dupes:
-                        lines.append("")
-                        lines.append("🔄 Same image also posted as:")
-                        for d in dupes[:10]:
-                            lines.append(f"   Post {d['post_id']} → {d['filename']}")
-                        if len(dupes) > 10:
-                            lines.append(f"   ... and {len(dupes) - 10} more")
-
                 conn.close()
             except Exception:
                 pass
 
-        # ── Original filename ───────────────────────────────────
         if original_name:
             lines.insert(2, f"📁 Original: {original_name}")
 
-        # ── Text file fallback ──────────────────────────────────
         txt_url = ""
         txt_type = ""
         txt_tags = ""
@@ -360,7 +343,6 @@ class GalleryWidget(QWidget):
             except Exception:
                 pass
 
-        # ── Assemble ────────────────────────────────────────────
         posted = db_posted or txt_posted
         if posted:
             lines.append(f"📅 Posted: {posted}")
@@ -398,10 +380,6 @@ class GalleryWidget(QWidget):
 
         return lines
 
-    # ═══════════════════════════════════════════════════════════════
-    # BUTTONS
-    # ═══════════════════════════════════════════════════════════════
-
     def _view_current(self):
         if self._current_file:
             self._open_system(self._current_file)
@@ -427,7 +405,7 @@ class GalleryWidget(QWidget):
             if system == "Darwin":
                 subprocess.Popen(["open", path])
             elif system == "Windows":
-                os.startfile(path)  # type: ignore[attr-defined]
+                os.startfile(path)
             else:
                 subprocess.Popen(["xdg-open", path])
         except Exception:
@@ -438,10 +416,6 @@ class GalleryWidget(QWidget):
         self.folder_btn.setEnabled(enabled)
         self.text_btn.setEnabled(enabled)
         self.copy_btn.setEnabled(enabled)
-
-    # ═══════════════════════════════════════════════════════════════
-    # CONTEXT MENU
-    # ═══════════════════════════════════════════════════════════════
 
     def _on_context_menu(self, pos):
         item = self.file_list.itemAt(pos)
@@ -456,6 +430,9 @@ class GalleryWidget(QWidget):
         if text_file and text_file.exists():
             menu.addAction("📝 View Linked Text", lambda: self._open_system(str(text_file)))
         menu.addSeparator()
+        if self._archiver and hasattr(self._archiver, "jump_to_reblog_web"):
+            menu.addAction("🔗 View Reblog Web", lambda: self._archiver.jump_to_reblog_web(post_id))
+            menu.addSeparator()
         menu.addAction("📋 Copy File Path", lambda: QApplication.clipboard().setText(filepath))
         menu.addAction("💾 Save As...", lambda: self._save_as(filepath))
         menu.exec(QCursor.pos())

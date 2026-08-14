@@ -1,6 +1,6 @@
 """
-Module: Automator
-Automated queue management — scan folders, auto-tag, upload all, scheduler.
+Module 3: Automator
+Automated queue management — scan, tag, upload, and schedule.
 """
 
 from .ui import AutomatorWidget

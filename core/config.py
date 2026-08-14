@@ -58,22 +58,10 @@ class Config:
             # Blog profiles
             "profiles": [],
 
-            # Publisher settings
-            "publisher_settings": {
-                "queue_dir": "queue",
-                "uploaded_dir": "uploaded",
-                "ai_captions": {
-                    "enabled": False,
-                },
-            },
-
-            # Archiver settings
-            "archiver_settings": {
-                "default_limit": 1000,
-                "default_batch_size": 20,
-                "parallel_downloads": 4,
-                "content_type": "all",
-            },
+            # Opaque per-module settings store. Core never knows or cares
+            # what's inside — each module owns its own key and its own
+            # defaults via get_module_settings()/set_module_settings().
+            "module_settings": {},
 
             # Active profile
             "active_profile": None,
@@ -137,6 +125,23 @@ class Config:
                             self._data[key].update(value)
                         else:
                             self._data[key] = value
+
+                # ── Legacy migration ──────────────────────────────
+                # Older config.json files stored module settings as
+                # top-level keys (e.g. "publisher_settings",
+                # "archiver_settings"). Fold any of those into the
+                # generic module_settings store so existing configs
+                # (queue/uploaded paths, download settings, etc.)
+                # keep working after the core-purity refactor.
+                for legacy_key in list(loaded.keys()):
+                    if legacy_key.endswith("_settings") and legacy_key != "module_settings":
+                        module_name = legacy_key[: -len("_settings")]
+                        legacy_value = loaded[legacy_key]
+                        if isinstance(legacy_value, dict):
+                            existing = self._data["module_settings"].setdefault(module_name, {})
+                            for k, v in legacy_value.items():
+                                existing.setdefault(k, v)
+
                 logger.debug(f"Config loaded from: {self._config_path}")
             else:
                 logger.debug(f"No config found at {self._config_path}, using defaults")
@@ -304,47 +309,32 @@ class Config:
     def active_profile(self, value: Optional[str]):
         self._data["active_profile"] = value
 
-    # Publisher paths
-    @property
-    def queue_dir(self) -> str:
-        return self._data.get("publisher_settings", {}).get("queue_dir", "queue")
+    # Generic per-module settings ─────────────────────────────────
+    # Core has no idea what "publisher" or "archiver" are — modules own
+    # their own settings keys and defaults entirely. This is the only
+    # interface core exposes for module-specific configuration.
 
-    @property
-    def uploaded_dir(self) -> str:
-        return self._data.get("publisher_settings", {}).get("uploaded_dir", "uploaded")
+    def get_module_settings(self, module_name: str, defaults: Optional[Dict] = None) -> Dict:
+        """
+        Get the settings dict for a module, creating it from `defaults`
+        the first time it's requested. Returns a *live* reference into
+        the config store, so callers may mutate it in place and then
+        call save() — this matches how the dict-mutation call sites in
+        this codebase already work.
+        """
+        store = self._data.setdefault("module_settings", {})
+        if module_name not in store:
+            store[module_name] = dict(defaults) if defaults else {}
+        elif defaults:
+            # Backfill any new keys a module has added since the settings
+            # were last saved, without clobbering the user's saved values.
+            for k, v in defaults.items():
+                store[module_name].setdefault(k, v)
+        return store[module_name]
 
-    @property
-    def publisher_settings(self) -> dict:
-        return self._data.get("publisher_settings", {})
-
-    @publisher_settings.setter
-    def publisher_settings(self, value: dict):
-        self._data["publisher_settings"] = value
-
-    # Archiver settings
-    @property
-    def archiver_settings(self) -> dict:
-        return self._data.get("archiver_settings", {})
-
-    @archiver_settings.setter
-    def archiver_settings(self, value: dict):
-        self._data["archiver_settings"] = value
-
-    @property
-    def default_limit(self) -> int:
-        return self.archiver_settings.get("default_limit", 1000)
-
-    @property
-    def default_batch_size(self) -> int:
-        return self.archiver_settings.get("default_batch_size", 20)
-
-    @property
-    def parallel_downloads(self) -> int:
-        return self.archiver_settings.get("parallel_downloads", 4)
-
-    @property
-    def content_type(self) -> str:
-        return self.archiver_settings.get("content_type", "all")
+    def set_module_settings(self, module_name: str, settings: Dict) -> None:
+        """Replace a module's settings wholesale."""
+        self._data.setdefault("module_settings", {})[module_name] = settings
 
 
 # Singleton instance getter

@@ -21,7 +21,7 @@ class LogPanel(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._publisher = None
+        self._automator = None
         self._setup_ui()
 
     def _setup_ui(self):
@@ -57,11 +57,11 @@ class LogPanel(QWidget):
         self.log_edit.setMaximumBlockCount(10000)
         layout.addWidget(self.log_edit, stretch=1)
 
-    def set_publisher(self, publisher):
-        self._publisher = publisher
+    def set_automator(self, automator):
+        self._automator = automator
 
     def append_log(self, level: str, message: str):
-        """Append a colored log message. Called by Publisher.log_to_all()."""
+        """Append a colored log message. Called by Automator.log_to_all()."""
         # Filter by level
         min_level = self.level_combo.currentText()
         level_order = {"DEBUG": 0, "INFO": 1, "WARNING": 2, "ERROR": 3}

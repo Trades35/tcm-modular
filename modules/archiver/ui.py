@@ -51,7 +51,7 @@ class ArchiverWidget(QWidget):
         self._restore_last_profile()
         self._load_sub_modules()
 
-        # ── FIX: Force initial profile load after sub-modules are loaded ──
+        # ── Force initial profile load after sub-modules are loaded ──
         current_profile = self.profile_combo.currentText()
         if current_profile and current_profile != "No profiles — add in Archiver":
             self._on_profile_changed(current_profile)
@@ -116,24 +116,33 @@ class ArchiverWidget(QWidget):
         # Download settings
         dl_group = QGroupBox("Download Settings")
         dl_layout = QFormLayout(dl_group)
+        arc_settings = self.cfg.get_module_settings(
+            "archiver",
+            defaults={
+                "default_limit": 1000,
+                "default_batch_size": 20,
+                "parallel_downloads": 4,
+                "content_type": "all",
+            },
+        )
         self.limit_spin = QSpinBox()
         self.limit_spin.setRange(1, 999999)
-        self.limit_spin.setValue(self.cfg.archiver_settings.get("default_limit", 1000))
+        self.limit_spin.setValue(arc_settings.get("default_limit", 1000))
         self.limit_spin.setSingleStep(100)
         dl_layout.addRow("Post limit:", self.limit_spin)
         self.batch_spin = QSpinBox()
         self.batch_spin.setRange(1, 20)
-        self.batch_spin.setValue(self.cfg.archiver_settings.get("default_batch_size", 20))
+        self.batch_spin.setValue(arc_settings.get("default_batch_size", 20))
         dl_layout.addRow("Batch size:", self.batch_spin)
         self.parallel_spin = QSpinBox()
         self.parallel_spin.setRange(1, 8)
-        self.parallel_spin.setValue(self.cfg.archiver_settings.get("parallel_downloads", 4))
+        self.parallel_spin.setValue(arc_settings.get("parallel_downloads", 4))
         dl_layout.addRow("Parallel:", self.parallel_spin)
         self.type_combo = QComboBox()
         self.type_combo.addItem("All types", "all")
         self.type_combo.addItem("Photos only", "photo")
         self.type_combo.addItem("Videos only", "video")
-        content_type = self.cfg.archiver_settings.get("content_type", "all")
+        content_type = arc_settings.get("content_type", "all")
         for i in range(self.type_combo.count()):
             if self.type_combo.itemData(i) == content_type:
                 self.type_combo.setCurrentIndex(i)
@@ -234,9 +243,7 @@ class ArchiverWidget(QWidget):
 
         return left
 
-    # ═══════════════════════════════════════════════════════════════
-    # FILTERS HELPERS
-    # ═══════════════════════════════════════════════════════════════
+    # ── FILTERS HELPERS ────────────────────────────────────────────
 
     def _clear_dates(self):
         """Reset date range to 'Any'."""
@@ -253,9 +260,7 @@ class ArchiverWidget(QWidget):
             result["to"] = self.date_to.date().toPython()
         return result
 
-    # ═══════════════════════════════════════════════════════════════
-    # PROFILE PERSISTENCE
-    # ═══════════════════════════════════════════════════════════════
+    # ── PROFILE PERSISTENCE ────────────────────────────────────────
 
     def _restore_last_profile(self):
         """Restore the last used profile from global config."""
@@ -274,9 +279,7 @@ class ArchiverWidget(QWidget):
             self.cfg._data["archiver_last_profile"] = profile_name
             self.cfg.save()
 
-    # ═══════════════════════════════════════════════════════════════
-    # SUB-MODULE REGISTRATION
-    # ═══════════════════════════════════════════════════════════════
+    # ── SUB-MODULE REGISTRATION ────────────────────────────────────
 
     def add_sub_tab(self, name: str, widget: QWidget, label: str, position: int = 99):
         self._sub_tabs.append((position, name, widget, label))
@@ -284,6 +287,32 @@ class ArchiverWidget(QWidget):
         self.tab_widget.clear()
         for pos, name, w, lbl in self._sub_tabs:
             self.tab_widget.addTab(w, lbl)
+
+    def get_selected_post_id(self) -> str:
+        """Get the currently selected post ID from the gallery."""
+        for _, name, widget, _ in self._sub_tabs:
+            if name == "gallery" and hasattr(widget, "get_selected_post_id"):
+                return widget.get_selected_post_id()
+        return None
+
+    def on_post_selected(self, post_id: str):
+        """Handle post selection from the gallery (passive — no tab switch)."""
+        for _, name, widget, _ in self._sub_tabs:
+            if name == "reblog_web" and hasattr(widget, "load_post"):
+                widget.load_post(post_id)
+
+    def jump_to_reblog_web(self, post_id: str):
+        """
+        Select a post AND switch to the Reblog Web tab. Used by the
+        Gallery's right-click 'View Reblog Web' context menu action —
+        deliberately separate from on_post_selected() so plain clicks in
+        the Gallery never yank focus away from what you're browsing.
+        """
+        for _, name, widget, _ in self._sub_tabs:
+            if name == "reblog_web" and hasattr(widget, "load_post"):
+                widget.load_post(post_id)
+                self.tab_widget.setCurrentWidget(widget)
+                return
 
     def _load_sub_modules(self):
         import importlib
@@ -302,6 +331,11 @@ class ArchiverWidget(QWidget):
                     widget = mod.register(self)
                     if widget and hasattr(widget, "set_archiver"):
                         widget.set_archiver(self)
+
+                    # ── Connect gallery signal ───────────────────────────
+                    if module_info.name == "gallery" and hasattr(widget, "post_selected"):
+                        widget.post_selected.connect(self.on_post_selected)
+
             except Exception as e:
                 print(f"Failed to load sub-module {module_info.name}: {e}")
 
@@ -420,7 +454,7 @@ class ArchiverWidget(QWidget):
             "parallel_downloads": self.parallel_spin.value(),
             "content_type": self.type_combo.currentData(),
         }
-        self.cfg.archiver_settings = archiver_settings
+        self.cfg.set_module_settings("archiver", archiver_settings)
         self.cfg.save()
 
         self._set_running(True)

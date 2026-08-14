@@ -28,16 +28,19 @@ class AutomatorWorker(QThread):
         self._stop_requested = False
         self._mode = "scan"
         self._items = None
+        self._caption = None
 
     def set_scan(self):
         self._mode = "scan"
 
-    def set_upload_all(self):
+    def set_upload_all(self, caption: str = None):
         self._mode = "upload_all"
+        self._caption = caption
 
-    def set_upload_selected(self, items: list):
+    def set_upload_selected(self, items: list, caption: str = None):
         self._mode = "upload_selected"
         self._items = items
+        self._caption = caption
 
     def run(self):
         try:
@@ -76,7 +79,7 @@ class AutomatorWorker(QThread):
 
         status = service.get_queue_status()
         self.status_update.emit(status)
-        self.scan_complete.emit([str(f) for f in new_files])
+        self.scan_complete.emit([str(f[0]) for f in new_files])
 
     def _run_upload_all(self, service: PublisherService):
         if self._stop_requested:
@@ -84,8 +87,10 @@ class AutomatorWorker(QThread):
 
         count = service.upload_all(
             state="queue",
-            use_npf=True,
+            caption=self._caption,
             stop_flag=lambda: self._stop_requested,
+            use_npf=True,
+            mature_override="auto",
         )
 
         self.upload_complete.emit(count)
@@ -98,8 +103,9 @@ class AutomatorWorker(QThread):
         count = service.upload_selected(
             items=self._items,
             state="queue",
-            use_npf=True,
             stop_flag=lambda: self._stop_requested,
+            use_npf=True,
+            mature_override="auto",
         )
 
         self.upload_complete.emit(count)

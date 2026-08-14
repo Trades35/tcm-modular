@@ -117,8 +117,9 @@ class SettingsService:
     def save_paths(queue_dir: str, uploaded_dir: str) -> None:
         """Save queue and uploaded folder paths to config."""
         cfg = get_config()
-        cfg.publisher_settings["queue_dir"] = queue_dir
-        cfg.publisher_settings["uploaded_dir"] = uploaded_dir
+        pub = cfg.get_module_settings("publisher")
+        pub["queue_dir"] = queue_dir
+        pub["uploaded_dir"] = uploaded_dir
         cfg.save()
         logger.info("Folder paths saved.")
 

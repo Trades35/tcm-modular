@@ -17,7 +17,6 @@ from requests_oauthlib import OAuth1Session
 
 from core.config import get_config
 from .database import PublisherDatabase
-from .npf import NPFBuilder
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +42,14 @@ class PublisherService:
         self.blog_name = blog_name
         self.cfg = cfg
 
-        pub_settings = cfg.publisher_settings
+        pub_settings = cfg.get_module_settings(
+            "publisher",
+            defaults={
+                "queue_dir": "queue",
+                "uploaded_dir": "uploaded",
+                "ai_captions": {"enabled": False},
+            },
+        )
 
         self.queue_dir = Path(pub_settings.get("queue_dir", "queue"))
         self.uploaded_dir = Path(pub_settings.get("uploaded_dir", "uploaded"))
@@ -320,89 +326,13 @@ class PublisherService:
         return None
 
     # ═══════════════════════════════════════════════════════════════
-    # NPF POSTING ENGINE — FIXED (indentation corrected)
+    # NOTE: Manual NPF post creation (title/body/drag-drop media) is
+    # handled by PublisherWorker._run_npf_post() in worker.py, which
+    # calls NPFBuilder.build() directly and posts the multipart request
+    # itself. That is the single, live code path for NPF posting — keep
+    # NPF posting logic there rather than re-introducing a second
+    # implementation here, to avoid the two drifting out of sync again.
     # ═══════════════════════════════════════════════════════════════
-
-    def post_npf(self, builder: NPFBuilder, media_files: Optional[Dict[str, str]] = None) -> bool:
-        """
-        Post an NPF post to Tumblr with optional inline media.
-        Cleans payload inline arrays to prevent API 400 / 8001 Bad Request errors.
-        """
-        if not self.is_ready:
-            self._log("ERROR", "Publisher not ready — check API keys.")
-            return False
-
-        raw_payload = builder.build()
-        
-        # ── FIX: Clean image/video blocks to follow strict NPF inline spec ──
-        cleaned_blocks = []
-        blocks_source = raw_payload.get("blocks", []) if isinstance(raw_payload, dict) else raw_payload
-        
-        for block in blocks_source:
-            b_type = block.get("type")
-            if b_type in ("image", "video") and "media" in block:
-                media_data = block["media"]
-                
-                # 🍏 FIX: Explicitly extract the first object from the list
-                if isinstance(media_data, list) and len(media_data) > 0:
-                    media_data = media_data[0]
-                
-                # Strip out explicit content types and clean down to raw upload token identifier
-                if isinstance(media_data, dict) and "identifier" in media_data:
-                    cleaned_blocks.append({
-                        "type": b_type,
-                        "media": {
-                            "identifier": media_data["identifier"]
-                        }
-                    })
-                    continue
-            
-            cleaned_blocks.append(block)
-
-        # Re-wrap the cleaned structural array
-        final_payload = {"blocks": cleaned_blocks}
-        if isinstance(raw_payload, dict) and "tags" in raw_payload:
-            final_payload["tags"] = raw_payload["tags"]
-
-        self._log("INFO", f"📝 Cleaned NPF Payload fields: {json.dumps(final_payload)}")
-
-        blog = self._clean_blog_name()
-        url = f"{API_BASE}/blog/{blog}/posts"
-
-        opened_files = []
-        try:
-            if media_files:
-                # ── Prepare multipart parameters ─────────────────────
-                data = {"json": json.dumps(final_payload)}
-                files = {}
-                
-                for identifier, filepath in media_files.items():
-                    fp = Path(filepath)
-                    if not fp.is_file():
-                        self._log("ERROR", f"Attached file missing: {fp}")
-                        continue
-                    fh = open(fp, "rb")
-                    opened_files.append(fh)
-                    files[identifier] = (fp.name, fh, self._get_mime_type(fp))
-                
-                resp = self._oauth.post(url, data=data, files=files, timeout=120)
-            else:
-                # ── Pure Text Fallback ────────────────────────────────
-                resp = self._oauth.post(url, json=final_payload, timeout=60)
-
-            if resp.status_code in (201, 200):
-                self._log("INFO", "✅ NPF post published successfully.")
-                return True
-            else:
-                self._log("ERROR", f"NPF post failed: HTTP {resp.status_code} — {resp.text[:200]}")
-                return False
-                
-        except Exception as e:
-            self._log("ERROR", f"NPF post failed execution: {e}")
-            return False
-        finally:
-            for fh in opened_files:
-                fh.close()
 
     # ═══════════════════════════════════════════════════════════════
     # LEGACY UPLOAD METHODS (for queue-based uploads)

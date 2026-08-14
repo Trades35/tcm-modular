@@ -1,13 +1,12 @@
 """
-Gallery sub-module for the Archiver.
-Displays downloaded images in a thumbnail grid.
+Gallery sub-module for Archiver.
 """
 
-from .ui import GalleryWidget
+from .ui import GalleryWidget  # ← Change to match the actual class
 
 
 def register(archiver):
-    """Register with the Archiver container."""
     widget = GalleryWidget()
-    archiver.add_sub_tab("gallery", widget, "🖼️ Gallery", position=1)
+    widget.set_archiver(archiver)
+    archiver.add_sub_tab("gallery", widget, "🖼️ Gallery", position=0)
     return widget

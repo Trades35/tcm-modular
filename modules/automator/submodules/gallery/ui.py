@@ -1,18 +1,25 @@
 """
-Simplified Gallery for Automator — thumbnails with selection only.
-No editor, no toolbar — just the grid.
+Gallery sub-module UI — media browser with thumbnail list,
+database-driven metadata panel, and quick actions.
 """
 
 import os
+import subprocess
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import Qt, QSize, Signal
+from PySide6.QtGui import QPixmap, QCursor, QIcon
 from PySide6.QtWidgets import (
-    QFrame,
-    QGridLayout,
+    QApplication,
+    QFileDialog,
+    QHBoxLayout,
     QLabel,
-    QScrollArea,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QPushButton,
+    QSplitter,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -20,184 +27,445 @@ from PySide6.QtWidgets import (
 from PIL import Image
 from PIL.ImageQt import ImageQt
 
-THUMB_SIZE = 100
+
+THUMB_SIZE = 64
+PREVIEW_SIZE = (500, 400)
 
 
-class _ThumbnailFrame(QFrame):
-    """Single thumbnail in the gallery grid."""
+class GalleryWidget(QWidget):
+    """Gallery tab with thumbnail list and database-backed details panel."""
 
-    clicked = Signal(str)
-
-    def __init__(self, filepath: str, is_video: bool = False, parent=None):
-        super().__init__(parent)
-        self.filepath = filepath
-        self.is_video = is_video
-        self._selected = False
-        self.setFixedSize(THUMB_SIZE + 16, THUMB_SIZE + 40)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._build()
-
-    def _build(self):
-        self.setStyleSheet(
-            "_ThumbnailFrame { background-color: #313244; border-radius: 6px; padding: 4px; }"
-            "_ThumbnailFrame:hover { background-color: #45475a; }"
-        )
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.setSpacing(4)
-
-        self.img_label = QLabel()
-        self.img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.img_label.setFixedSize(THUMB_SIZE, THUMB_SIZE)
-        self.img_label.setStyleSheet(
-            "QLabel { background-color: #11111b; border-radius: 4px; }"
-        )
-
-        if self.is_video:
-            self.img_label.setText("🎬\nVIDEO")
-            self.img_label.setStyleSheet(
-                "QLabel { background-color: #1e1e2e; border-radius: 4px; "
-                "color: #cba6f7; font-size: 18px; font-weight: bold; }"
-            )
-        else:
-            try:
-                img = Image.open(self.filepath)
-                img.thumbnail((THUMB_SIZE, THUMB_SIZE), Image.Resampling.LANCZOS)
-                qimg = ImageQt(img.convert("RGBA"))
-                self.img_label.setPixmap(QPixmap.fromImage(qimg))
-            except Exception:
-                self.img_label.setText("⚠️")
-
-        layout.addWidget(self.img_label, alignment=Qt.AlignmentFlag.AlignCenter)
-
-        name = Path(self.filepath).name
-        if len(name) > 18:
-            name = name[:15] + "..."
-        name_label = QLabel(name)
-        name_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        name_label.setStyleSheet(
-            "QLabel { color: #cdd6f4; font-size: 9px; background: none; }"
-        )
-        layout.addWidget(name_label)
-
-    @property
-    def selected(self) -> bool:
-        return self._selected
-
-    @selected.setter
-    def selected(self, value: bool):
-        self._selected = value
-        if value:
-            self.setStyleSheet(
-                "_ThumbnailFrame { background-color: #cba6f7; border-radius: 6px; "
-                "border: 2px solid #f5c2e7; padding: 4px; }"
-            )
-        else:
-            self.setStyleSheet(
-                "_ThumbnailFrame { background-color: #313244; border-radius: 6px; padding: 4px; }"
-                "_ThumbnailFrame:hover { background-color: #45475a; }"
-            )
-
-    def mousePressEvent(self, event):
-        self.clicked.emit(self.filepath)
-        super().mousePressEvent(event)
-
-
-class SimpleGallery(QWidget):
-    """
-    Simplified gallery — just thumbnails with selection.
-    No editor, no toolbar — designed for the Automator.
-    """
-
-    selection_changed = Signal(list)  # Emits list of selected filepaths
-
-    IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
-    VIDEO_EXTS = {".mp4", ".webm", ".mov"}
+    post_selected = Signal(str)  # Emitted when a post is selected
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._thumbnails = []
-        self._selected_files = []
+        self._images_dir = None
+        self._automator = None
+        self._db_path = None
+        self._text_dir = None
+        self._files = []
+        self._current_file = None
         self._setup_ui()
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
 
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setStyleSheet(
-            "QScrollArea { background-color: transparent; border: none; }"
+        controls = QHBoxLayout()
+        self.dir_label = QLabel("No profile selected")
+        self.dir_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
+        controls.addWidget(self.dir_label)
+        controls.addStretch()
+
+        self.status_label = QLabel("Ready")
+        self.status_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
+        controls.addWidget(self.status_label)
+
+        self.count_label = QLabel("")
+        self.count_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
+        controls.addWidget(self.count_label)
+
+        refresh_btn = QPushButton("🔄 Refresh")
+        refresh_btn.clicked.connect(self.refresh)
+        controls.addWidget(refresh_btn)
+
+        layout.addLayout(controls)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        self.file_list = QListWidget()
+        self.file_list.setIconSize(QSize(THUMB_SIZE, THUMB_SIZE))
+        self.file_list.setStyleSheet("QListWidget { background-color: #1e1e2e; border: none; }")
+        self.file_list.setMinimumWidth(200)
+        self.file_list.currentItemChanged.connect(self._on_file_selected)
+        self.file_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.file_list.customContextMenuRequested.connect(self._on_context_menu)
+        splitter.addWidget(self.file_list)
+
+        right_panel = QVBoxLayout()
+        right_panel.setSpacing(8)
+
+        self.preview_label = QLabel("Select an image")
+        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_label.setMinimumHeight(300)
+        self.preview_label.setStyleSheet(
+            "background-color: #11111b; border-radius: 6px; color: #6c7086; font-size: 14px;"
         )
+        right_panel.addWidget(self.preview_label, stretch=1)
 
-        self.grid_container = QWidget()
-        self.grid_container.setStyleSheet("QWidget { background-color: transparent; }")
-        self.grid = QGridLayout(self.grid_container)
-        self.grid.setSpacing(8)
-        self.grid.setContentsMargins(4, 4, 4, 4)
-        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        actions_row = QHBoxLayout()
+        actions_row.setSpacing(8)
+        self.view_btn = QPushButton("🖼️ View")
+        self.view_btn.clicked.connect(self._view_current)
+        actions_row.addWidget(self.view_btn)
+        self.folder_btn = QPushButton("📁 Folder")
+        self.folder_btn.clicked.connect(self._open_current_folder)
+        actions_row.addWidget(self.folder_btn)
+        self.text_btn = QPushButton("📝 Text")
+        self.text_btn.clicked.connect(self._open_current_text)
+        actions_row.addWidget(self.text_btn)
+        self.copy_btn = QPushButton("📋 Copy Path")
+        self.copy_btn.clicked.connect(self._copy_current_path)
+        actions_row.addWidget(self.copy_btn)
+        right_panel.addLayout(actions_row)
 
-        self.scroll.setWidget(self.grid_container)
-        layout.addWidget(self.scroll)
+        self.info_edit = QTextEdit()
+        self.info_edit.setReadOnly(True)
+        self.info_edit.setMaximumHeight(280)
+        self.info_edit.setStyleSheet("""
+            QTextEdit {
+                background-color: #181825;
+                border-radius: 6px;
+                border: 1px solid #313244;
+                color: #cdd6f4;
+                font-size: 12px;
+            }
+        """)
+        right_panel.addWidget(self.info_edit)
 
-    def load_directory(self, directory: str):
-        """Load all images and videos from a directory recursively."""
-        self.clear()
+        right_widget = QWidget()
+        right_widget.setLayout(right_panel)
+        splitter.addWidget(right_widget)
+        splitter.setSizes([250, 550])
+        layout.addWidget(splitter, stretch=1)
+        self._set_buttons_enabled(False)
 
-        qdir = Path(directory)
-        if not qdir.exists():
+    # ═══════════════════════════════════════════════════════════════
+    # PUBLIC
+    # ═══════════════════════════════════════════════════════════════
+
+    def set_automator(self, automator):
+        self._automator = automator
+
+    def load_directory(self, path: str):
+        """
+        Point the gallery at a flat folder of images (the Publisher queue
+        folder, in Automator's case) and refresh. Unlike Archiver's
+        per-blog output_dir (images/text/downloads.db subfolders), the
+        queue folder has no companion database or text sidecar — the
+        details panel just won't show that metadata here, which refresh()
+        already handles gracefully via its None-checks.
+        """
+        if not path:
             return
+        self._images_dir = Path(path)
+        self._db_path = None
+        self._text_dir = None
+        self.dir_label.setText(str(self._images_dir))
+        self.refresh()
 
-        all_exts = self.IMAGE_EXTS | self.VIDEO_EXTS
-
-        files = []
-        for root, dirs, filenames in os.walk(qdir):
-            for fname in filenames:
-                fp = Path(root) / fname
-                if fp.is_file() and fp.suffix.lower() in all_exts:
-                    files.append(fp)
-
-        files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
-
-        columns = 4
-        for i, fp in enumerate(files):
-            is_video = fp.suffix.lower() in self.VIDEO_EXTS
-            thumb = _ThumbnailFrame(str(fp), is_video=is_video)
-            thumb.clicked.connect(self._on_thumbnail_clicked)
-            self._thumbnails.append(thumb)
-
-            row = i // columns
-            col = i % columns
-            self.grid.addWidget(thumb, row, col)
-
-    def clear(self):
-        """Remove all thumbnails."""
-        self._thumbnails = []
-        self._selected_files = []
-
-        while self.grid.count():
-            item = self.grid.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-
-        self.selection_changed.emit([])
-
-    def get_selected_files(self) -> list:
-        """Return list of selected filepaths."""
-        return [thumb.filepath for thumb in self._thumbnails if thumb.selected]
-
-    def _on_thumbnail_clicked(self, filepath: str):
-        """Toggle selection."""
-        for thumb in self._thumbnails:
-            if thumb.filepath == filepath:
-                thumb.selected = not thumb.selected
-                break
-
-        selected = self.get_selected_files()
-        self.selection_changed.emit(selected)
+    def get_selected_post_id(self) -> str:
+        """Get the selected post ID from the gallery."""
+        if self._current_file:
+            return os.path.basename(self._current_file).split("_")[0]
+        return None
 
     def refresh(self):
-        """Refresh the current view."""
-        pass
+        self.file_list.clear()
+        self.preview_label.setText("Select an image")
+        self.info_edit.clear()
+        self._files = []
+        self._current_file = None
+        self._set_buttons_enabled(False)
+
+        self.status_label.setText("⏳ Loading gallery...")
+        self.status_label.setStyleSheet("color: #f9e2af; font-size: 12px;")
+
+        if not self._images_dir or not self._images_dir.exists():
+            self.dir_label.setText("No images directory found")
+            self.count_label.setText("")
+            self.status_label.setText("📭 No images directory found")
+            self.status_label.setStyleSheet("color: #6c7086; font-size: 12px;")
+            return
+
+        image_files = sorted(
+            [f for f in self._images_dir.iterdir()
+             if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg", ".png", ".gif", ".webp")],
+            key=lambda f: f.stat().st_mtime,
+            reverse=True,
+        )
+
+        self._files = image_files
+        self.count_label.setText(f"{len(image_files)} images")
+
+        if not image_files:
+            self.status_label.setText("📭 No images found")
+            self.status_label.setStyleSheet("color: #6c7086; font-size: 12px;")
+            return
+
+        self.status_label.setText(f"✅ Displaying {len(image_files)} images")
+        self.status_label.setStyleSheet("color: #a6e3a1; font-size: 12px;")
+
+        for fp in image_files[:500]:
+            item = QListWidgetItem(os.path.basename(fp.stem))
+            item.setData(Qt.ItemDataRole.UserRole, str(fp))
+            try:
+                img = Image.open(fp)
+                img.thumbnail((THUMB_SIZE, THUMB_SIZE), Image.Resampling.LANCZOS)
+                qimg = ImageQt(img.convert("RGBA"))
+                item.setIcon(QIcon(QPixmap.fromImage(qimg)))
+            except Exception:
+                pass
+            self.file_list.addItem(item)
+
+    def _on_file_selected(self, current, previous):
+        if not current:
+            self._set_buttons_enabled(False)
+            return
+
+        filepath = current.data(Qt.ItemDataRole.UserRole)
+        if not filepath or not os.path.exists(filepath):
+            self._set_buttons_enabled(False)
+            return
+
+        self._current_file = filepath
+        self._set_buttons_enabled(True)
+
+        # ── Extract post ID and emit signal ──────────────────────────
+        post_id = os.path.basename(filepath).split("_")[0]
+        self.post_selected.emit(post_id)
+
+        # Show preview
+        try:
+            img = Image.open(filepath)
+            img.thumbnail(PREVIEW_SIZE, Image.Resampling.LANCZOS)
+            qimg = ImageQt(img.convert("RGBA"))
+            self.preview_label.setPixmap(QPixmap.fromImage(qimg))
+            self.preview_label.setStyleSheet("background-color: #11111b; border-radius: 6px;")
+        except Exception:
+            self.preview_label.setText("⚠️ Failed to load")
+            self.preview_label.setStyleSheet(
+                "background-color: #11111b; border-radius: 6px; color: #f38ba8; font-size: 14px;"
+            )
+
+        # Build metadata
+        lines = self._build_info_lines(filepath, post_id)
+        self.info_edit.setText("\n".join(lines))
+
+    def _build_info_lines(self, filepath: str, post_id: str) -> list:
+        # ... (existing _build_info_lines method — unchanged)
+        # Keep your existing implementation
+        lines = []
+
+        file_size = os.path.getsize(filepath)
+        size_str = (
+            f"{file_size / 1024:.1f} KB"
+            if file_size < 1024 * 1024
+            else f"{file_size / 1024 / 1024:.1f} MB"
+        )
+
+        try:
+            with Image.open(filepath) as img:
+                dims = f"{img.size[0]}x{img.size[1]}"
+        except Exception:
+            dims = "unknown"
+
+        lines.append(f"📄 Post ID: {post_id}")
+        lines.append(f"📁 Our file: {os.path.basename(filepath)}")
+        lines.append(f"📐 Dimensions: {dims}")
+        lines.append(f"💾 Size: {size_str}")
+
+        # ── Database ────────────────────────────────────────────
+        db_url = ""
+        db_tags = ""
+        db_title = ""
+        db_caption = ""
+        db_downloaded = ""
+        db_posted = ""
+        original_name = ""
+
+        if self._db_path and self._db_path.exists():
+            import sqlite3
+            try:
+                conn = sqlite3.connect(str(self._db_path))
+                conn.row_factory = sqlite3.Row
+                c = conn.cursor()
+
+                c.execute(
+                    "SELECT downloaded_at, original_filename FROM downloaded_images "
+                    "WHERE filename = ? AND success = 1",
+                    (os.path.basename(filepath),),
+                )
+                row = c.fetchone()
+                if row:
+                    db_downloaded = row["downloaded_at"]
+                    original_name = row["original_filename"] or ""
+
+                c.execute(
+                    "SELECT title, caption, tags, post_url FROM post_text "
+                    "WHERE post_id = ?",
+                    (post_id,),
+                )
+                text_row = c.fetchone()
+                if text_row:
+                    db_url = text_row["post_url"] or ""
+                    db_tags = text_row["tags"] or ""
+                    db_title = text_row["title"] or ""
+                    db_caption = text_row["caption"] or ""
+
+                c.execute(
+                    "SELECT post_date FROM processed_posts WHERE post_id = ?",
+                    (post_id,),
+                )
+                proc_row = c.fetchone()
+                if proc_row and proc_row["post_date"]:
+                    db_posted = proc_row["post_date"]
+
+                conn.close()
+            except Exception:
+                pass
+
+        if original_name:
+            lines.insert(2, f"📁 Original: {original_name}")
+
+        # ── Text file fallback ──────────────────────────────────
+        txt_url = ""
+        txt_type = ""
+        txt_tags = ""
+        txt_title = ""
+        txt_body = ""
+        txt_posted = ""
+
+        text_file = self._text_dir / f"{post_id}.txt" if self._text_dir else None
+        if text_file and text_file.exists():
+            try:
+                with open(text_file, "r", encoding="utf-8") as f:
+                    content = f.read()
+
+                for line in content.split("\n"):
+                    line = line.strip()
+                    if line.startswith("URL:") and not txt_url:
+                        txt_url = line[4:].strip()
+                    elif line.startswith("Type:") and not txt_type:
+                        txt_type = line[5:].strip()
+                    elif line.startswith("TAGS:") and not txt_tags:
+                        txt_tags = line[6:].strip()
+                    elif line.startswith("Posted:") and not txt_posted:
+                        txt_posted = line[7:].strip()
+
+                title_match = content.split("TITLE:\n")
+                if len(title_match) > 1:
+                    txt_title = title_match[1].split("\n\n")[0].strip()
+
+                caption_match = content.split("CAPTION:\n")
+                if len(caption_match) > 1:
+                    caption_end = caption_match[1].split("\n\n")[0]
+                    if caption_end.strip():
+                        db_caption = caption_end.strip()
+
+                body_match = content.split("BODY:\n")
+                if len(body_match) > 1:
+                    body_end = body_match[1].split("\n\n")[0]
+                    txt_body = body_end.strip()
+
+            except Exception:
+                pass
+
+        posted = db_posted or txt_posted
+        if posted:
+            lines.append(f"📅 Posted: {posted}")
+        if db_downloaded:
+            lines.append(f"📥 Downloaded: {db_downloaded}")
+
+        url = db_url or txt_url
+        if url:
+            lines.append(f"🔗 URL: {url}")
+        if txt_type:
+            lines.append(f"📋 Type: {txt_type}")
+
+        tags = db_tags or txt_tags
+        if tags:
+            lines.append(f"🏷 Tags: {tags}")
+
+        title = db_title or txt_title
+        if title:
+            lines.append(f"📌 Title: {title}")
+
+        if db_caption:
+            clean = db_caption[:600]
+            if len(db_caption) > 600:
+                clean += "..."
+            lines.append("")
+            lines.append("📝 Caption:")
+            lines.append(f"   {clean}")
+        elif txt_body:
+            clean = txt_body[:600]
+            if len(txt_body) > 600:
+                clean += "..."
+            lines.append("")
+            lines.append("📝 Body:")
+            lines.append(f"   {clean}")
+
+        return lines
+
+    # ═══════════════════════════════════════════════════════════════
+    # BUTTONS
+    # ═══════════════════════════════════════════════════════════════
+
+    def _view_current(self):
+        if self._current_file:
+            self._open_system(self._current_file)
+
+    def _open_current_folder(self):
+        if self._current_file:
+            self._open_system(str(Path(self._current_file).parent))
+
+    def _open_current_text(self):
+        if self._current_file:
+            post_id = os.path.basename(self._current_file).split("_")[0]
+            text_file = self._text_dir / f"{post_id}.txt" if self._text_dir else None
+            if text_file and text_file.exists():
+                self._open_system(str(text_file))
+
+    def _copy_current_path(self):
+        if self._current_file:
+            QApplication.clipboard().setText(self._current_file)
+
+    def _open_system(self, path: str):
+        try:
+            system = __import__("platform").system()
+            if system == "Darwin":
+                subprocess.Popen(["open", path])
+            elif system == "Windows":
+                os.startfile(path)  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except Exception:
+            pass
+
+    def _set_buttons_enabled(self, enabled: bool):
+        self.view_btn.setEnabled(enabled)
+        self.folder_btn.setEnabled(enabled)
+        self.text_btn.setEnabled(enabled)
+        self.copy_btn.setEnabled(enabled)
+
+    # ═══════════════════════════════════════════════════════════════
+    # CONTEXT MENU
+    # ═══════════════════════════════════════════════════════════════
+
+    def _on_context_menu(self, pos):
+        item = self.file_list.itemAt(pos)
+        if not item:
+            return
+        filepath = item.data(Qt.ItemDataRole.UserRole)
+        menu = QMenu(self)
+        menu.addAction("🖼️ View Full Size", lambda: self._open_system(filepath))
+        menu.addAction("📁 Open Containing Folder", lambda: self._open_system(str(Path(filepath).parent)))
+        post_id = os.path.basename(filepath).split("_")[0]
+        text_file = self._text_dir / f"{post_id}.txt" if self._text_dir else None
+        if text_file and text_file.exists():
+            menu.addAction("📝 View Linked Text", lambda: self._open_system(str(text_file)))
+        menu.addSeparator()
+        menu.addAction("📋 Copy File Path", lambda: QApplication.clipboard().setText(filepath))
+        menu.addAction("💾 Save As...", lambda: self._save_as(filepath))
+        menu.exec(QCursor.pos())
+
+    def _save_as(self, source: str):
+        dest, _ = QFileDialog.getSaveFileName(
+            self, "Save Image As", os.path.basename(source),
+            "Images (*.jpg *.jpeg *.png *.gif *.webp)"
+        )
+        if dest:
+            import shutil
+            shutil.copy2(source, dest)

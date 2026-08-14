@@ -84,11 +84,24 @@ class NPFBuilder:
                 if isinstance(media_data, list) and len(media_data) > 0:
                     media_data = media_data[0]
                 if isinstance(media_data, dict) and "identifier" in media_data:
+                    media_obj = {"identifier": media_data["identifier"]}
+                    # Keep the MIME type — Tumblr's own NPF docs and every
+                    # working example always include `type` alongside
+                    # `identifier` for attached (multipart) media. Stripping
+                    # it is what was causing the persistent 400 / code 8001.
+                    if media_data.get("type"):
+                        media_obj["type"] = media_data["type"]
+                    if media_data.get("width"):
+                        media_obj["width"] = media_data["width"]
+                    if media_data.get("height"):
+                        media_obj["height"] = media_data["height"]
+
+                    # Per the NPF spec: image blocks require `media` to be an
+                    # ARRAY of media objects; video blocks require `media` to
+                    # be a SINGLE media object (not wrapped in a list).
                     block_copy = {
                         "type": b_type,
-                        "media": {
-                            "identifier": media_data["identifier"]
-                        }
+                        "media": [media_obj] if b_type == "image" else media_obj,
                     }
                     if self.mature_label and b_type in ("image", "video"):
                         block_copy["label"] = self.mature_label
