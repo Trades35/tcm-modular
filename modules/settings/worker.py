@@ -14,7 +14,6 @@ logger = logging.getLogger(__name__)
 class SettingsWorker(QThread):
     """Background worker for testing API connections."""
 
-    # Signals
     validation_complete = Signal(str, bool, str)  # (service_name, success, message)
     error_occurred = Signal(str)
 

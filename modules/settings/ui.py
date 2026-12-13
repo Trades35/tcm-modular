@@ -1,12 +1,12 @@
 """
-Settings UI — API keys, paths, AI configuration panel.
+Settings UI — API keys, AI configuration panel.
+Two-column layout: Tumblr + Gemini side-by-side, then AI settings below.
 """
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -21,13 +21,12 @@ from PySide6.QtWidgets import (
 )
 
 from core.config import get_config
-from core.events import emit
 from .service import SettingsService
 from .worker import SettingsWorker
 
 
 class SettingsWidget(QWidget):
-    """Settings tab for API keys, paths, and AI configuration."""
+    """Settings tab for API keys and AI configuration."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -37,145 +36,40 @@ class SettingsWidget(QWidget):
         self._load_current_settings()
 
     def _setup_ui(self):
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(16)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setStyleSheet("QScrollArea { border: none; }")
+        scroll.setStyleSheet("QScrollArea { border: none; background-color: transparent; }")
 
         container = QWidget()
-        container.setMaximumWidth(600)
+        container.setStyleSheet("background-color: transparent;")
         container_layout = QVBoxLayout(container)
-        container_layout.setSpacing(12)
-        container_layout.setContentsMargins(12, 12, 12, 12)
+        container_layout.setSpacing(16)
+        container_layout.setContentsMargins(0, 0, 0, 0)
 
-        # ── Tumblr API Section ──────────────────────────────────
-        tumblr_group = QGroupBox("Tumblr API (OAuth 1.0a)")
-        tumblr_layout = QFormLayout(tumblr_group)
-        tumblr_layout.setSpacing(6)
+        top_row = QHBoxLayout()
+        top_row.setSpacing(16)
 
-        self.consumer_key_input = QLineEdit()
-        self.consumer_key_input.setPlaceholderText("Consumer Key from api.tumblr.com")
-        self.consumer_key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        tumblr_layout.addRow("Consumer Key:", self._build_key_row(self.consumer_key_input))
+        tumblr_group = self._build_tumblr_group()
+        top_row.addWidget(tumblr_group, stretch=1)
 
-        self.consumer_secret_input = QLineEdit()
-        self.consumer_secret_input.setPlaceholderText("Consumer Secret")
-        self.consumer_secret_input.setEchoMode(QLineEdit.EchoMode.Password)
-        tumblr_layout.addRow("Consumer Secret:", self._build_key_row(self.consumer_secret_input))
+        gemini_group = self._build_gemini_group()
+        top_row.addWidget(gemini_group, stretch=1)
 
-        self.oauth_token_input = QLineEdit()
-        self.oauth_token_input.setPlaceholderText("OAuth Token")
-        self.oauth_token_input.setEchoMode(QLineEdit.EchoMode.Password)
-        tumblr_layout.addRow("OAuth Token:", self._build_key_row(self.oauth_token_input))
+        container_layout.addLayout(top_row)
 
-        self.oauth_secret_input = QLineEdit()
-        self.oauth_secret_input.setPlaceholderText("OAuth Secret")
-        self.oauth_secret_input.setEchoMode(QLineEdit.EchoMode.Password)
-        tumblr_layout.addRow("OAuth Secret:", self._build_key_row(self.oauth_secret_input))
-
-        tumblr_actions = QHBoxLayout()
-        self.tumblr_test_btn = QPushButton("🔌 Test Connection")
-        self.tumblr_test_btn.clicked.connect(self._on_test_tumblr)
-        tumblr_actions.addWidget(self.tumblr_test_btn)
-
-        self.tumblr_status = QLabel("")
-        self.tumblr_status.setStyleSheet("font-size: 12px;")
-        tumblr_actions.addWidget(self.tumblr_status, stretch=1)
-        tumblr_layout.addRow("", tumblr_actions)
-
-        container_layout.addWidget(tumblr_group)
-
-        # ── Google Gemini Section ───────────────────────────────
-        gemini_group = QGroupBox("Google Gemini (AI Captions)")
-        gemini_layout = QFormLayout(gemini_group)
-        gemini_layout.setSpacing(6)
-
-        self.gemini_key_input = QLineEdit()
-        self.gemini_key_input.setPlaceholderText("API Key from aistudio.google.com")
-        self.gemini_key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        gemini_layout.addRow("API Key:", self._build_key_row(self.gemini_key_input))
-
-        gemini_actions = QHBoxLayout()
-        self.gemini_test_btn = QPushButton("🔌 Test Connection")
-        self.gemini_test_btn.clicked.connect(self._on_test_gemini)
-        gemini_actions.addWidget(self.gemini_test_btn)
-
-        self.gemini_status = QLabel("")
-        self.gemini_status.setStyleSheet("font-size: 12px;")
-        gemini_actions.addWidget(self.gemini_status, stretch=1)
-        gemini_layout.addRow("", gemini_actions)
-
-        container_layout.addWidget(gemini_group)
-
-        # ── Paths Section ───────────────────────────────────────
-        paths_group = QGroupBox("Folder Paths")
-        paths_layout = QFormLayout(paths_group)
-        paths_layout.setSpacing(6)
-
-        queue_row = QHBoxLayout()
-        self.queue_path_input = QLineEdit()
-        self.queue_path_input.setPlaceholderText("Queue folder for uploads...")
-        queue_row.addWidget(self.queue_path_input)
-        queue_browse_btn = QPushButton("...")
-        queue_browse_btn.setFixedWidth(40)
-        queue_browse_btn.clicked.connect(self._browse_queue)
-        queue_row.addWidget(queue_browse_btn)
-        paths_layout.addRow("Queue Folder:", queue_row)
-
-        uploaded_row = QHBoxLayout()
-        self.uploaded_path_input = QLineEdit()
-        self.uploaded_path_input.setPlaceholderText("Uploaded folder (completed)...")
-        uploaded_row.addWidget(self.uploaded_path_input)
-        uploaded_browse_btn = QPushButton("...")
-        uploaded_browse_btn.setFixedWidth(40)
-        uploaded_browse_btn.clicked.connect(self._browse_uploaded)
-        uploaded_row.addWidget(uploaded_browse_btn)
-        paths_layout.addRow("Uploaded Folder:", uploaded_row)
-
-        container_layout.addWidget(paths_group)
-
-        # ── AI Caption Settings ─────────────────────────────────
-        ai_group = QGroupBox("AI Caption Settings")
-        ai_layout = QVBoxLayout(ai_group)
-        ai_layout.setSpacing(8)
-
-        self.ai_enabled_cb = QCheckBox("Enable AI-generated captions for uploads")
-        ai_layout.addWidget(self.ai_enabled_cb)
-
-        model_layout = QHBoxLayout()
-        model_layout.addWidget(QLabel("Model:"))
-        self.model_combo = QComboBox()
-        self.model_combo.addItems([
-            "gemini-2.5-flash",
-            "gemini-2.0-flash",
-            "gemini-1.5-flash",
-            "gemini-1.5-pro",
-        ])
-        self.model_combo.setMinimumWidth(200)
-        model_layout.addWidget(self.model_combo)
-        model_layout.addStretch()
-        ai_layout.addLayout(model_layout)
-
-        ai_layout.addWidget(QLabel("Caption Prompt Template:"))
-        self.prompt_edit = QPlainTextEdit()
-        self.prompt_edit.setPlaceholderText(
-            "Describe this image in a single engaging sentence. "
-            "Keep it under 200 characters. No hashtags."
-        )
-        self.prompt_edit.setMaximumHeight(80)
-        ai_layout.addWidget(self.prompt_edit)
-
+        ai_group = self._build_ai_group()
         container_layout.addWidget(ai_group)
 
-        # ── Save All Button ─────────────────────────────────────
         save_row = QHBoxLayout()
         save_row.addStretch()
         self.save_all_btn = QPushButton("💾 Save All Settings")
         self.save_all_btn.setObjectName("primaryButton")
         self.save_all_btn.setMinimumWidth(200)
+        self.save_all_btn.setMinimumHeight(40)
         self.save_all_btn.clicked.connect(self._on_save_all)
         save_row.addWidget(self.save_all_btn)
         save_row.addStretch()
@@ -185,18 +79,110 @@ class SettingsWidget(QWidget):
         scroll.setWidget(container)
         layout.addWidget(scroll)
 
+    def _build_tumblr_group(self) -> QGroupBox:
+        group = QGroupBox("🔑 Tumblr API (OAuth 1.0a)")
+        layout = QFormLayout(group)
+        layout.setSpacing(8)
+        layout.setContentsMargins(16, 20, 16, 16)
+
+        self.consumer_key_input = QLineEdit()
+        self.consumer_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        layout.addRow("Consumer Key:", self._build_key_row(self.consumer_key_input))
+
+        self.consumer_secret_input = QLineEdit()
+        self.consumer_secret_input.setEchoMode(QLineEdit.EchoMode.Password)
+        layout.addRow("Consumer Secret:", self._build_key_row(self.consumer_secret_input))
+
+        self.oauth_token_input = QLineEdit()
+        self.oauth_token_input.setEchoMode(QLineEdit.EchoMode.Password)
+        layout.addRow("OAuth Token:", self._build_key_row(self.oauth_token_input))
+
+        self.oauth_secret_input = QLineEdit()
+        self.oauth_secret_input.setEchoMode(QLineEdit.EchoMode.Password)
+        layout.addRow("OAuth Secret:", self._build_key_row(self.oauth_secret_input))
+
+        actions = QHBoxLayout()
+        self.tumblr_test_btn = QPushButton("🔌 Test Connection")
+        self.tumblr_test_btn.clicked.connect(self._on_test_tumblr)
+        actions.addWidget(self.tumblr_test_btn)
+
+        self.tumblr_status = QLabel("")
+        self.tumblr_status.setStyleSheet("font-size: 12px;")
+        actions.addWidget(self.tumblr_status, stretch=1)
+        layout.addRow("", actions)
+
+        return group
+
+    def _build_gemini_group(self) -> QGroupBox:
+        group = QGroupBox("🤖 Google Gemini (AI Captions)")
+        layout = QFormLayout(group)
+        layout.setSpacing(8)
+        layout.setContentsMargins(16, 20, 16, 16)
+
+        self.gemini_key_input = QLineEdit()
+        self.gemini_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        layout.addRow("API Key:", self._build_key_row(self.gemini_key_input))
+
+        actions = QHBoxLayout()
+        self.gemini_test_btn = QPushButton("🔌 Test Connection")
+        self.gemini_test_btn.clicked.connect(self._on_test_gemini)
+        actions.addWidget(self.gemini_test_btn)
+
+        self.gemini_status = QLabel("")
+        self.gemini_status.setStyleSheet("font-size: 12px;")
+        actions.addWidget(self.gemini_status, stretch=1)
+        layout.addRow("", actions)
+
+        return group
+
+    def _build_ai_group(self) -> QGroupBox:
+        group = QGroupBox("🧠 AI Caption Settings")
+        layout = QVBoxLayout(group)
+        layout.setSpacing(10)
+        layout.setContentsMargins(16, 20, 16, 16)
+
+        self.ai_enabled_cb = QCheckBox("Enable AI-generated captions for uploads")
+        self.ai_enabled_cb.setStyleSheet("font-weight: 500;")
+        layout.addWidget(self.ai_enabled_cb)
+
+        model_row = QHBoxLayout()
+        model_row.addWidget(QLabel("Model:"))
+        self.model_combo = QComboBox()
+        self.model_combo.addItems([
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-pro",
+            "gemini-3.8-flash",
+            "gemini-3.7-flash",
+            "gemini-3.5-flash",
+        ])
+        self.model_combo.setMinimumWidth(200)
+        model_row.addWidget(self.model_combo)
+        model_row.addStretch()
+        layout.addLayout(model_row)
+
+        layout.addWidget(QLabel("Caption Prompt Template:"))
+        self.prompt_edit = QPlainTextEdit()
+        self.prompt_edit.setPlaceholderText(
+            "Describe this image in a single engaging sentence. "
+            "Keep it under 200 characters. No hashtags."
+        )
+        self.prompt_edit.setMaximumHeight(80)
+        layout.addWidget(self.prompt_edit)
+
+        return group
+
     def _build_key_row(self, input_widget: QLineEdit) -> QWidget:
         row = QWidget()
         row_layout = QHBoxLayout(row)
         row_layout.setContentsMargins(0, 0, 0, 0)
         row_layout.setSpacing(4)
 
-        input_widget.setMinimumWidth(350)
+        input_widget.setMinimumWidth(250)
         row_layout.addWidget(input_widget)
 
         toggle_btn = QPushButton("👁")
-        toggle_btn.setFixedWidth(36)
-        toggle_btn.setToolTip("Show/Hide")
+        toggle_btn.setFixedWidth(32)
 
         def toggle():
             if input_widget.echoMode() == QLineEdit.EchoMode.Password:
@@ -208,39 +194,26 @@ class SettingsWidget(QWidget):
 
         toggle_btn.clicked.connect(toggle)
         row_layout.addWidget(toggle_btn)
+
         return row
 
-    def _browse_queue(self):
-        directory = QFileDialog.getExistingDirectory(
-            self, "Select Queue Folder", self.queue_path_input.text() or "."
-        )
-        if directory:
-            self.queue_path_input.setText(directory)
-
-    def _browse_uploaded(self):
-        directory = QFileDialog.getExistingDirectory(
-            self, "Select Uploaded Folder", self.uploaded_path_input.text() or "."
-        )
-        if directory:
-            self.uploaded_path_input.setText(directory)
-
     def _load_current_settings(self):
-        self.consumer_key_input.setText(self.cfg.tumblr_consumer_key)
-        self.consumer_secret_input.setText(self.cfg.tumblr_consumer_secret)
-        self.oauth_token_input.setText(self.cfg.tumblr_oauth_token)
-        self.oauth_secret_input.setText(self.cfg.tumblr_oauth_secret)
-
-        self.gemini_key_input.setText(self.cfg.ai_gemini_api_key)
-
-        pub = self.cfg.publisher_settings
-        self.queue_path_input.setText(pub.get("queue_dir", "queue"))
-        self.uploaded_path_input.setText(pub.get("uploaded_dir", "uploaded"))
-
-        self.ai_enabled_cb.setChecked(self.cfg.ai_enabled)
-        idx = self.model_combo.findText(self.cfg.ai_model)
+        self.consumer_key_input.setText(self.cfg.get("tumblr_consumer_key", ""))
+        self.consumer_secret_input.setText(self.cfg.get("tumblr_consumer_secret", ""))
+        self.oauth_token_input.setText(self.cfg.get("tumblr_oauth_token", ""))
+        self.oauth_secret_input.setText(self.cfg.get("tumblr_oauth_secret", ""))
+        self.gemini_key_input.setText(self.cfg.get("ai_gemini_api_key", ""))
+        self.ai_enabled_cb.setChecked(bool(self.cfg.get("ai_enabled", False)))
+        
+        model = self.cfg.get("ai_model", "gemini-2.0-flash")
+        idx = self.model_combo.findText(model)
         if idx >= 0:
             self.model_combo.setCurrentIndex(idx)
-        self.prompt_edit.setPlainText(self.cfg.ai_prompt)
+        else:
+            self.model_combo.addItem(model)
+            self.model_combo.setCurrentText(model)
+
+        self.prompt_edit.setPlainText(self.cfg.get("ai_prompt", ""))
 
     def _on_save_all(self):
         SettingsService.save_tumblr_keys(
@@ -252,20 +225,13 @@ class SettingsWidget(QWidget):
 
         SettingsService.save_gemini_key(self.gemini_key_input.text().strip())
 
-        SettingsService.save_paths(
-            self.queue_path_input.text().strip() or "queue",
-            self.uploaded_path_input.text().strip() or "uploaded",
-        )
-
         SettingsService.save_ai_settings(
             self.ai_enabled_cb.isChecked(),
             self.model_combo.currentText(),
             self.prompt_edit.toPlainText().strip(),
         )
 
-        emit("settings.updated", {})
-
-        QMessageBox.information(self, "Settings Saved", "All settings have been saved.")
+        QMessageBox.information(self, "Settings Saved", "All settings have been saved to config.json.")
 
     def _on_test_tumblr(self):
         consumer_key = self.consumer_key_input.text().strip()

@@ -77,15 +77,17 @@ class LogWidget(QWidget):
         log_group = QGroupBox("Log")
         log_layout = QVBoxLayout(log_group)
 
-        # Controls
         controls = QHBoxLayout()
         self.auto_scroll_cb = QCheckBox("Auto-scroll")
         self.auto_scroll_cb.setChecked(True)
         controls.addWidget(self.auto_scroll_cb)
+
         self.show_debug_cb = QCheckBox("Show DEBUG")
         self.show_debug_cb.toggled.connect(self._on_debug_toggled)
         controls.addWidget(self.show_debug_cb)
+
         controls.addStretch()
+
         clear_btn = QPushButton("Clear")
         clear_btn.clicked.connect(self.clear_log)
         controls.addWidget(clear_btn)

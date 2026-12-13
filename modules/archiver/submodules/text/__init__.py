@@ -7,7 +7,6 @@ from .ui import TextWidget
 
 
 def register(archiver):
-    """Register with the Archiver container."""
     widget = TextWidget()
     archiver.add_sub_tab("text", widget, "📝 Text", position=3)
     return widget

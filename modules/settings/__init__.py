@@ -1,17 +1,16 @@
 """
-Module 1: Settings
-API keys, paths, AI configuration, Test Connection.
+Settings — API keys, AI configuration.
 """
 
-from .ui import SettingsWidget
+
+def _make_widget():
+    from modules.settings.ui import SettingsWidget
+    return SettingsWidget()
 
 
-def init():
-    """Register with the core app. Called by core.app module loader."""
-    from core.app import register_module
-    register_module(
-        name="settings",
-        widget_class=SettingsWidget,
-        tab_label="⚙️ Settings",
-        position=4,
-    )
+manifest = {
+    "name": "settings",
+    "tab_label": "⚙️ Settings",
+    "position": 5,
+    "widget_class_factory": _make_widget,
+}

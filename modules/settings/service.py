@@ -72,6 +72,7 @@ class SettingsService:
         try:
             from google import genai
             client = genai.Client(api_key=api_key)
+            # Note: Listing models requires a valid API key. If it fails, the key is invalid.
             models = client.models.list()
 
             gemini_models = [m.name for m in models if "gemini" in m.name.lower()]
@@ -81,13 +82,40 @@ class SettingsService:
                 return False, "No Gemini models found. Check API key permissions."
 
         except ImportError:
-            return False, "google-generativeai library is not installed. Run: pip install google-generativeai"
+            return False, "google-genai library is not installed. Run: pip install google-genai"
         except Exception as e:
-            error_msg = str(e)
-            if "API_KEY_INVALID" in error_msg or "403" in error_msg:
-                return False, "Invalid API key. Check your Google AI Studio key."
-            else:
-                return False, f"Connection failed: {error_msg}"
+            details = getattr(e, "details", None)
+            error_body = details.get("error", details) if isinstance(details, dict) else {}
+            api_code = getattr(e, "code", None) or error_body.get("code")
+            api_status = getattr(e, "status", None) or error_body.get("status")
+            message = getattr(e, "message", None) or error_body.get("message") or str(e)
+
+            reasons = []
+            for detail in error_body.get("details", []) if isinstance(error_body, dict) else []:
+                if isinstance(detail, dict) and detail.get("reason"):
+                    reasons.append(str(detail["reason"]))
+            reason = ", ".join(dict.fromkeys(reasons))
+
+            # Never let a credential appear in the Settings status or diagnostic log.
+            message = str(message).replace(api_key, "[REDACTED]")
+            reason = reason.replace(api_key, "[REDACTED]")
+            logger.warning(
+                "Gemini connection check rejected: code=%s status=%s reason=%s message=%s",
+                api_code, api_status, reason or "unknown", message,
+            )
+
+            combined = f"{reason} {message}".lower()
+            if "api_key_invalid" in combined or "api key not valid" in combined:
+                return False, "Google reports this Gemini API key as invalid. Check that it was copied correctly and is active."
+            if api_code == 403 or str(api_status).upper() == "PERMISSION_DENIED":
+                explanation = message or "Google denied access to this Gemini API request."
+                return False, (
+                    f"Google denied Gemini access (403): {explanation} "
+                    "Check the Google AI Studio project status, API key restrictions, verification, and billing."
+                )
+            if api_code == 401 or str(api_status).upper() == "UNAUTHENTICATED":
+                return False, f"Google did not authenticate this Gemini API key: {message}"
+            return False, f"Gemini connection failed ({api_code or 'no status'}): {message}"
 
     @staticmethod
     def save_tumblr_keys(
@@ -98,10 +126,10 @@ class SettingsService:
     ) -> None:
         """Save Tumblr API keys to config."""
         cfg = get_config()
-        cfg.tumblr_consumer_key = consumer_key
-        cfg.tumblr_consumer_secret = consumer_secret
-        cfg.tumblr_oauth_token = oauth_token
-        cfg.tumblr_oauth_secret = oauth_secret
+        cfg.set("tumblr_consumer_key", consumer_key)
+        cfg.set("tumblr_consumer_secret", consumer_secret)
+        cfg.set("tumblr_oauth_token", oauth_token)
+        cfg.set("tumblr_oauth_secret", oauth_secret)
         cfg.save()
         logger.info("Tumblr API keys saved.")
 
@@ -109,25 +137,16 @@ class SettingsService:
     def save_gemini_key(api_key: str) -> None:
         """Save Gemini API key to config."""
         cfg = get_config()
-        cfg.ai_gemini_api_key = api_key
+        cfg.set("ai_gemini_api_key", api_key)
         cfg.save()
         logger.info("Gemini API key saved.")
-
-    @staticmethod
-    def save_paths(queue_dir: str, uploaded_dir: str) -> None:
-        """Save queue and uploaded folder paths to config."""
-        cfg = get_config()
-        cfg.publisher_settings["queue_dir"] = queue_dir
-        cfg.publisher_settings["uploaded_dir"] = uploaded_dir
-        cfg.save()
-        logger.info("Folder paths saved.")
 
     @staticmethod
     def save_ai_settings(enabled: bool, model: str, prompt: str) -> None:
         """Save AI caption settings to config."""
         cfg = get_config()
-        cfg.ai_enabled = enabled
-        cfg.ai_model = model
-        cfg.ai_prompt = prompt
+        cfg.set("ai_enabled", enabled)
+        cfg.set("ai_model", model)
+        cfg.set("ai_prompt", prompt)
         cfg.save()
         logger.info("AI settings saved.")

@@ -1,1 +1,1 @@
-"""Core package for Tumblr Content Manager — Modular Edition v0.0.0.1-beta."""
+"""Core package for Tumblr Content Manager V3."""

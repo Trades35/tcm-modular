@@ -1,152 +1,132 @@
 """
-QThread worker for the Publisher module.
-Thin wrapper — all logic in PublisherService.
+Publisher workers — QThread wrappers for posting and AI captions.
+
+All workers follow the same signal contract:
+    log_message(str, str)      — level, message
+    error_occurred(str)        — fatal error
+    finished()                 — done (success or fail)
+
+Plus worker-specific signals for results.
 """
 
 import logging
+from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
-from .service import PublisherService
+from core.config import get_config
+from core.runtime import dev_mode_enabled
+from modules.publisher.service import PublisherService
 
 logger = logging.getLogger(__name__)
 
 
-class PublisherWorker(QThread):
-    """Runs publisher operations off the GUI thread."""
+class PostWorker(QThread):
+    """Sends an NPF payload to Tumblr in the background."""
 
     log_message = Signal(str, str)
-    progress_update = Signal(int, int)
-    scan_complete = Signal(list)
-    upload_complete = Signal(int)
-    status_update = Signal(dict)
-    caption_generated = Signal()
     error_occurred = Signal(str)
+    post_complete = Signal(bool, str)  # (success, error_message_or_empty)
 
-    def __init__(self, blog_name: str, parent=None):
-        super().__init__(parent)
+    def __init__(self, blog_name: str, payload: dict, media_files: dict[str, Path] | None = None):
+        super().__init__()
         self.blog_name = blog_name
-        self._stop_requested = False
-        self._mode = "scan"
-        self._state = "queue"
-        self._caption = None
-        self._items = None
-        self._use_npf = False
-        self._mature_override = "auto"
-        self._mature_label = "safe"
-        self._mature_sub_options = []
+        self.payload = payload
+        self.media_files = media_files or {}
 
-    def set_scan(self):
-        self._mode = "scan"
-
-    def set_upload_all(
-        self,
-        state: str = "queue",
-        caption: str = None,
-        use_npf: bool = False,
-        mature_override: str = "auto",
-        mature_label: str = "safe",
-        mature_sub_options: list = None,
-    ):
-        self._mode = "upload_all"
-        self._state = state
-        self._caption = caption
-        self._use_npf = use_npf
-        self._mature_override = mature_override
-        self._mature_label = mature_label
-        self._mature_sub_options = mature_sub_options or []
-
-    def set_upload_selected(
-        self,
-        items: list,
-        state: str = "queue",
-        use_npf: bool = False,
-        mature_override: str = "auto",
-        mature_label: str = "safe",
-        mature_sub_options: list = None,
-    ):
-        self._mode = "upload_selected"
-        self._items = items
-        self._state = state
-        self._use_npf = use_npf
-        self._mature_override = mature_override
-        self._mature_label = mature_label
-        self._mature_sub_options = mature_sub_options or []
-
-    def run(self):
+    def run(self) -> None:
         try:
+            if dev_mode_enabled():
+                message = "Developer mode blocks live Tumblr posts. Restart without --dev to publish."
+                self.log_message.emit("WARNING", message)
+                self.post_complete.emit(False, message)
+                return
             service = PublisherService(blog_name=self.blog_name)
-            service._log_callback = lambda level, msg: self.log_message.emit(level, msg)
-            service._progress_callback = lambda cur, tot: self.progress_update.emit(cur, tot)
-
             if not service.is_ready:
-                self.error_occurred.emit(
-                    "Tumblr API keys not configured. Please set them in Settings."
-                )
-                service.close()
+                self.post_complete.emit(False, "Tumblr API keys not configured.")
                 return
 
-            if self._mode == "scan":
-                self._run_scan(service)
-            elif self._mode == "upload_all":
-                self._run_upload_all(service)
-            elif self._mode == "upload_selected":
-                self._run_upload_selected(service)
+            self.log_message.emit(
+                "INFO",
+                f"📤 Posting to {self.blog_name} "
+                f"({'multipart' if self.media_files else 'JSON'})...",
+            )
 
-            service.close()
+            success, error = service.post_npf(self.payload, self.media_files)
+            self.post_complete.emit(success, error)
 
-        except Exception as e:
-            logger.exception("Fatal error in publisher worker")
-            self.error_occurred.emit(str(e))
+            if success:
+                self.log_message.emit("INFO", "✅ Post published successfully.")
+            else:
+                self.log_message.emit("ERROR", f"❌ Post failed: {error}")
 
-    def _run_scan(self, service: PublisherService):
-        """Scan for new files in the queue folder."""
-        service._log("INFO", f"Scanning queue folder: {service.queue_dir}")
-        new_files = service.scan_queue()
+        except Exception as exc:
+            logger.exception("Fatal error in PostWorker")
+            self.error_occurred.emit(str(exc))
+            self.post_complete.emit(False, str(exc))
 
-        if new_files:
-            service._log("INFO", f"Found {len(new_files)} new file(s).")
-            service.register_files(new_files)
-        else:
-            service._log("INFO", "No new files found.")
 
-        status = service.get_queue_status()
-        self.status_update.emit(status)
-        self.scan_complete.emit([str(f) for f in new_files])
+class AICaptionWorker(QThread):
+    """Generates an AI caption for an image using Gemini."""
 
-    def _run_upload_all(self, service: PublisherService):
-        """Upload all queued files."""
-        if self._stop_requested:
+    log_message = Signal(str, str)
+    error_occurred = Signal(str)
+    caption_ready = Signal(str, str)  # (image_path, caption_text)
+
+    def __init__(self, image_path: str):
+        super().__init__()
+        self.image_path = image_path
+
+    def run(self) -> None:
+        cfg = get_config()
+        if dev_mode_enabled():
+            self.log_message.emit("WARNING", "Developer mode blocks external AI caption requests.")
+            self.caption_ready.emit(self.image_path, "")
+            return
+        if not cfg.ai_enabled or not cfg.has_gemini_key:
+            self.caption_ready.emit(self.image_path, "")
             return
 
-        count = service.upload_all(
-            state=self._state,
-            caption=self._caption,
-            stop_flag=lambda: self._stop_requested,
-            use_npf=self._use_npf,
-            mature_override=self._mature_override,
-            mature_label=self._mature_label,
-            mature_sub_options=self._mature_sub_options,
-        )
+        api_key = cfg.get("ai_gemini_api_key")
+        model_name = cfg.get("ai_model", "gemini-2.0-flash")
+        prompt = cfg.get("ai_prompt", "Describe this image beautifully.")
 
-        self.upload_complete.emit(count)
-        self.status_update.emit(service.get_queue_status())
+        self.log_message.emit("INFO", f"🤖 Generating caption for {Path(self.image_path).name}...")
 
-    def _run_upload_selected(self, service: PublisherService):
-        """Upload selected files."""
-        if self._stop_requested:
-            return
+        try:
+            from google import genai
+            from PIL import Image
 
-        count = service.upload_selected(
-            items=self._items,
-            state=self._state,
-            stop_flag=lambda: self._stop_requested,
-            use_npf=self._use_npf,
-            mature_override=self._mature_override,
-            mature_label=self._mature_label,
-            mature_sub_options=self._mature_sub_options,
-        )
-        self.upload_complete.emit(count)
+            client = genai.Client(api_key=api_key)
+            img = Image.open(self.image_path)
 
-    def stop(self):
-        self._stop_requested = True
+            # Simple retry loop for transient API hiccups
+            for attempt in range(3):
+                try:
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=[prompt, img],
+                    )
+                    if response and response.text:
+                        caption = response.text.strip().replace('"', "")
+                        if len(caption) > 300:
+                            caption = caption[:297] + "..."
+                        self.caption_ready.emit(self.image_path, caption)
+                        self.log_message.emit("INFO", f"✨ Caption generated: {caption[:50]}...")
+                        return
+                except Exception as exc:
+                    if attempt == 2:
+                        raise
+                    self.log_message.emit("WARNING", f"Gemini attempt {attempt + 1} failed: {exc}")
+                    import time
+                    time.sleep(2 ** attempt)
+
+            self.caption_ready.emit(self.image_path, "")
+
+        except ImportError:
+            self.error_occurred.emit("google-genai package not installed.")
+            self.caption_ready.emit(self.image_path, "")
+        except Exception as exc:
+            logger.exception("AI Caption generation failed")
+            self.error_occurred.emit(f"AI caption failed: {exc}")
+            self.caption_ready.emit(self.image_path, "")

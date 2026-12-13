@@ -1,281 +1,198 @@
 """
-Publisher database — tracks queued, uploaded, and skipped files.
-Self-contained, no core file dependencies.
+Publisher database — drafts storage.
+
+Composing a post takes effort (writing text, adding media, tags).
+Losing that effort because Tumblr's API hiccuped is unacceptable.
+This SQLite store persists drafts locally so they survive crashes,
+restarts, and failed posts.
+
+Only the drafts table lives here. The actual Tumblr post queue
+(the files waiting to be uploaded) belongs to the Automator module.
 """
 
+import json
+import logging
 import sqlite3
-import os
 from pathlib import Path
-from typing import Optional, List, Dict, Tuple
+from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 
 class PublisherDatabase:
-    """SQLite database for publisher queue management."""
+    """Manages local drafts for the Publisher module."""
 
-    def __init__(self, db_path: Path):
-        self.db_path = db_path
-        self._conn = None
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self._conn: Optional[sqlite3.Connection] = None
+        self._init_tables()
 
     @property
-    def conn(self):
+    def conn(self) -> sqlite3.Connection:
         if self._conn is None:
-            self._conn = sqlite3.connect(str(self.db_path))
+            self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
             self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA journal_mode=WAL")
         return self._conn
 
-    def init_tables(self):
-        """Create publisher tables if they don't exist."""
-        cursor = self.conn.cursor()
-        
-        # Check if old table exists with old schema
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='publisher_queue'")
-        table_exists = cursor.fetchone() is not None
-        
-        if table_exists:
-            # Check if we need to migrate from old schema (filename) to new schema (file_path)
-            cursor.execute("PRAGMA table_info(publisher_queue)")
-            columns = [col[1] for col in cursor.fetchall()]
-            
-            if "file_path" not in columns and "filename" in columns:
-                # Old schema — rename table and recreate
-                cursor.execute("ALTER TABLE publisher_queue RENAME TO publisher_queue_old")
-                self.conn.commit()
-                
-                # Create new table with file_path and mature_label
-                cursor.execute("""
-                    CREATE TABLE publisher_queue (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        file_path TEXT UNIQUE NOT NULL,
-                        file_hash TEXT NOT NULL,
-                        caption TEXT DEFAULT '',
-                        tags TEXT DEFAULT '',
-                        mature_label TEXT DEFAULT 'safe',
-                        status TEXT DEFAULT 'queued',
-                        uploaded_at TIMESTAMP,
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                """)
-                
-                # Migrate data from old table
-                cursor.execute("""
-                    INSERT INTO publisher_queue (file_path, file_hash, caption, tags, status, uploaded_at, created_at)
-                    SELECT filename, file_hash, caption, tags, status, uploaded_at, created_at
-                    FROM publisher_queue_old
-                """)
-                self.conn.commit()
-                
-                # Drop old table
-                cursor.execute("DROP TABLE publisher_queue_old")
-                self.conn.commit()
-        else:
-            # Fresh table with mature_label
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS publisher_queue (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    file_path TEXT UNIQUE NOT NULL,
-                    file_hash TEXT NOT NULL,
-                    caption TEXT DEFAULT '',
-                    tags TEXT DEFAULT '',
-                    mature_label TEXT DEFAULT 'safe',
-                    status TEXT DEFAULT 'queued',
-                    uploaded_at TIMESTAMP,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-        
-        # Migration: Add mature_label if missing (for existing databases)
-        cursor.execute("PRAGMA table_info(publisher_queue)")
-        columns = [col[1] for col in cursor.fetchall()]
-        if "mature_label" not in columns:
-            cursor.execute("ALTER TABLE publisher_queue ADD COLUMN mature_label TEXT DEFAULT 'safe'")
-            self.conn.commit()
-        
-        # Folder tags table
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS publisher_folder_tags (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                folder_name TEXT UNIQUE NOT NULL,
-                tags TEXT DEFAULT '',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_publisher_queue_hash ON publisher_queue(file_hash)")
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_publisher_queue_status ON publisher_queue(status)")
-        
-        self.conn.commit()
-        self._ensure_default_folder_tags()
-
-    def _ensure_default_folder_tags(self):
-        cursor = self.conn.cursor()
-        cursor.execute(
-            "INSERT OR IGNORE INTO publisher_folder_tags (folder_name, tags) VALUES (?, ?)",
-            ("_general", "")
-        )
-        self.conn.commit()
-
-    # ═══════════════════════════════════════════════════════════════
-    # QUEUE OPERATIONS
-    # ═══════════════════════════════════════════════════════════════
-
-    def register_upload(self, file_path: str, file_hash: str, caption: str = "", tags: str = "", mature_label: str = "safe") -> bool:
-        cursor = self.conn.cursor()
-        try:
-            cursor.execute("""
-                INSERT OR IGNORE INTO publisher_queue (file_path, file_hash, caption, tags, mature_label, status)
-                VALUES (?, ?, ?, ?, ?, 'queued')
-            """, (file_path, file_hash, caption, tags, mature_label))
-            self.conn.commit()
-            return cursor.rowcount > 0
-        except sqlite3.IntegrityError:
-            return False
-
-    def get_queued_files(self) -> List[tuple]:
-        cursor = self.conn.cursor()
-        cursor.execute("""
-            SELECT id, file_path, caption, tags, mature_label, file_hash
-            FROM publisher_queue
-            WHERE status = 'queued'
-            ORDER BY created_at
-        """)
-        return cursor.fetchall()
-
-    def mark_uploaded(self, file_path: str) -> bool:
-        cursor = self.conn.cursor()
-        cursor.execute("""
-            UPDATE publisher_queue
-            SET status = 'uploaded', uploaded_at = CURRENT_TIMESTAMP
-            WHERE file_path = ?
-        """, (file_path,))
-        self.conn.commit()
-        return cursor.rowcount > 0
-
-    def mark_skipped(self, file_path: str) -> bool:
-        cursor = self.conn.cursor()
-        cursor.execute("""
-            UPDATE publisher_queue
-            SET status = 'skipped'
-            WHERE file_path = ?
-        """, (file_path,))
-        self.conn.commit()
-        return cursor.rowcount > 0
-
-    def clear_queue(self):
-        cursor = self.conn.cursor()
-        cursor.execute("DELETE FROM publisher_queue WHERE status = 'queued'")
-        self.conn.commit()
-
-    def is_file_queued(self, file_hash: str) -> bool:
-        cursor = self.conn.cursor()
-        cursor.execute(
-            "SELECT id FROM publisher_queue WHERE file_hash = ? AND status IN ('queued', 'uploaded')",
-            (file_hash,)
-        )
-        return cursor.fetchone() is not None
-
-    def get_upload_status(self) -> dict:
-        cursor = self.conn.cursor()
-        cursor.execute("SELECT status, COUNT(*) FROM publisher_queue GROUP BY status")
-        rows = cursor.fetchall()
-        status = {"queued": 0, "uploaded": 0, "skipped": 0}
-        for row in rows:
-            status[row[0]] = row[1]
-        return status
-
-    # ═══════════════════════════════════════════════════════════════
-    # MIGRATION — Fix stale entries (filename-only → full path)
-    # ═══════════════════════════════════════════════════════════════
-
-    def migrate_filename_to_path(self, queue_dir: Path) -> int:
-        """
-        Migrate old entries that have just a filename (no subfolder) to full relative paths.
-        Returns number of entries migrated.
-        """
-        cursor = self.conn.cursor()
-        cursor.execute("SELECT id, file_path FROM publisher_queue WHERE status = 'queued'")
-        rows = cursor.fetchall()
-        count = 0
-
-        for row in rows:
-            row_id = row[0]
-            current_path = row[1]
-
-            # Check if this is just a filename (no path separator)
-            if "/" not in current_path and "\\" not in current_path:
-                # Search for the file in the queue directory (including subfolders)
-                found_path = None
-                for root, dirs, files in os.walk(queue_dir):
-                    if current_path in files:
-                        rel_path = str(Path(root).relative_to(queue_dir))
-                        if rel_path == ".":
-                            rel_path = current_path
-                        else:
-                            rel_path = str(Path(rel_path) / current_path)
-                        found_path = rel_path
-                        break
-
-                if found_path:
-                    cursor.execute("""
-                        UPDATE publisher_queue
-                        SET file_path = ?
-                        WHERE id = ?
-                    """, (found_path, row_id))
-                    count += 1
-
-        self.conn.commit()
-        return count
-
-    # ═══════════════════════════════════════════════════════════════
-    # FOLDER TAGS — FIXED
-    # ═══════════════════════════════════════════════════════════════
-
-    def set_folder_tags(self, folder_name_or_dict, tags: str = None) -> None:
-        """
-        Set folder tag mappings.
-        Can be called with:
-          - A dict: set_folder_tags({"cars": "cars, luxury"})
-          - Two strings: set_folder_tags("cars", "cars, luxury")
-        """
-        cursor = self.conn.cursor()
-        
-        # If called with a dict
-        if isinstance(folder_name_or_dict, dict):
-            for folder_name, tag_str in folder_name_or_dict.items():
-                cursor.execute("""
-                    INSERT INTO publisher_folder_tags (folder_name, tags)
-                    VALUES (?, ?)
-                    ON CONFLICT(folder_name) DO UPDATE SET tags = excluded.tags
-                """, (folder_name, tag_str))
-        else:
-            # Called with folder_name, tags
-            cursor.execute("""
-                INSERT INTO publisher_folder_tags (folder_name, tags)
-                VALUES (?, ?)
-                ON CONFLICT(folder_name) DO UPDATE SET tags = excluded.tags
-            """, (folder_name_or_dict, tags))
-        
-        self.conn.commit()
-
-    def get_folder_tags(self) -> Dict[str, str]:
-        """Get all folder tag mappings."""
-        cursor = self.conn.cursor()
-        cursor.execute("SELECT folder_name, tags FROM publisher_folder_tags")
-        return {row[0]: row[1] for row in cursor.fetchall()}
-
-    def get_folder_tag(self, folder_name: str) -> Optional[str]:
-        """Get tags for a specific folder."""
-        cursor = self.conn.cursor()
-        cursor.execute("SELECT tags FROM publisher_folder_tags WHERE folder_name = ?", (folder_name,))
-        row = cursor.fetchone()
-        return row["tags"] if row else None
-
-    def delete_folder_tags(self, folder_name: str):
-        """Delete a folder tag mapping."""
-        cursor = self.conn.cursor()
-        cursor.execute("DELETE FROM publisher_folder_tags WHERE folder_name = ?", (folder_name,))
-        self.conn.commit()
-
-    def close(self):
-        if self._conn:
+    def close(self) -> None:
+        if self._conn is not None:
             self._conn.close()
             self._conn = None
+
+    def __enter__(self) -> "PublisherDatabase":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def _init_tables(self) -> None:
+        c = self.conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS publisher_drafts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                blog_name TEXT NOT NULL,
+                title TEXT DEFAULT '',
+                body_blocks TEXT NOT NULL,
+                tags TEXT DEFAULT '',
+                state TEXT DEFAULT 'queue',
+                mature_label TEXT DEFAULT 'safe',
+                mature_sub_labels TEXT DEFAULT '',
+                media_identifiers TEXT DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        self.conn.commit()
+
+    # ── Draft CRUD ───────────────────────────────────────────────
+
+    def create_draft(
+        self,
+        blog_name: str,
+        title: str = "",
+        body_blocks: list[dict] | None = None,
+        tags: str = "",
+        state: str = "queue",
+        mature_label: str = "safe",
+        mature_sub_labels: list[str] | None = None,
+        media_identifiers: dict[str, str] | None = None,
+    ) -> int:
+        """
+        Create a new draft. Returns the new draft's ID.
+        Blocks and identifiers are stored as JSON — the DB doesn't care
+        what's inside them.
+        """
+        c = self.conn.cursor()
+        c.execute("""
+            INSERT INTO publisher_drafts
+            (blog_name, title, body_blocks, tags, state, mature_label,
+             mature_sub_labels, media_identifiers)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            blog_name,
+            title,
+            json.dumps(body_blocks or []),
+            tags,
+            state,
+            mature_label,
+            ",".join(mature_sub_labels or []),
+            json.dumps(media_identifiers or {}),
+        ))
+        self.conn.commit()
+        last_id = c.lastrowid
+        if last_id is None:
+            raise RuntimeError("Insert failed — no rowid returned")
+        return last_id
+
+    def update_draft(
+        self,
+        draft_id: int,
+        title: Optional[str] = None,
+        body_blocks: Optional[list[dict]] = None,
+        tags: Optional[str] = None,
+        state: Optional[str] = None,
+        mature_label: Optional[str] = None,
+        mature_sub_labels: Optional[list[str]] = None,
+        media_identifiers: Optional[dict[str, str]] = None,
+        blog_name: Optional[str] = None,
+    ) -> None:
+        """Update any subset of draft fields. NULL means 'leave unchanged'."""
+        fields = []
+        values = []
+
+        if blog_name is not None:
+            fields.append("blog_name = ?")
+            values.append(blog_name)
+        if title is not None:
+            fields.append("title = ?")
+            values.append(title)
+        if body_blocks is not None:
+            fields.append("body_blocks = ?")
+            values.append(json.dumps(body_blocks))
+        if tags is not None:
+            fields.append("tags = ?")
+            values.append(tags)
+        if state is not None:
+            fields.append("state = ?")
+            values.append(state)
+        if mature_label is not None:
+            fields.append("mature_label = ?")
+            values.append(mature_label)
+        if mature_sub_labels is not None:
+            fields.append("mature_sub_labels = ?")
+            values.append(",".join(mature_sub_labels))
+        if media_identifiers is not None:
+            fields.append("media_identifiers = ?")
+            values.append(json.dumps(media_identifiers))
+
+        if not fields:
+            return
+
+        fields.append("updated_at = CURRENT_TIMESTAMP")
+        values.append(draft_id)
+
+        c = self.conn.cursor()
+        c.execute(
+            f"UPDATE publisher_drafts SET {', '.join(fields)} WHERE id = ?",
+            values,
+        )
+        self.conn.commit()
+
+    def get_draft(self, draft_id: int) -> Optional[dict]:
+        c = self.conn.cursor()
+        c.execute("SELECT * FROM publisher_drafts WHERE id = ?", (draft_id,))
+        row = c.fetchone()
+        if not row:
+            return None
+        return self._row_to_dict(row)
+
+    def list_drafts(self, blog_name: Optional[str] = None) -> list[dict]:
+        """List drafts newest-first, optionally filtered by blog."""
+        c = self.conn.cursor()
+        if blog_name:
+            c.execute(
+                "SELECT * FROM publisher_drafts WHERE blog_name = ? "
+                "ORDER BY updated_at DESC",
+                (blog_name,),
+            )
+        else:
+            c.execute("SELECT * FROM publisher_drafts ORDER BY updated_at DESC")
+        return [self._row_to_dict(row) for row in c.fetchall()]
+
+    def delete_draft(self, draft_id: int) -> bool:
+        c = self.conn.cursor()
+        c.execute("DELETE FROM publisher_drafts WHERE id = ?", (draft_id,))
+        self.conn.commit()
+        return c.rowcount > 0
+
+    @staticmethod
+    def _row_to_dict(row: sqlite3.Row) -> dict:
+        """Convert a raw row to a dict with JSON fields decoded."""
+        d = dict(row)
+        d["body_blocks"] = json.loads(d.get("body_blocks") or "[]")
+        d["media_identifiers"] = json.loads(d.get("media_identifiers") or "{}")
+        d["mature_sub_labels"] = [
+            s for s in (d.get("mature_sub_labels") or "").split(",") if s
+        ]
+        return d

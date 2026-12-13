@@ -1,40 +1,63 @@
 """
-Archiver database — SQLite tables for downloaded images, videos, and posts.
-Self-contained, no core dependencies.
+Archiver database — SQLite for downloaded images, videos, text, and posts.
+
+The schema is migrated in place when new fields are needed. This
+connection is shared by the media worker threads, so every database
+operation is guarded by a reentrant lock.
 """
 
 import logging
 import sqlite3
+import threading
+from functools import wraps
 from pathlib import Path
 from typing import Optional
 
 logger = logging.getLogger(__name__)
 
 
+def _synchronized(method):
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class ArchiverDatabase:
     """Manages the SQLite database for the Archiver module."""
 
-    def __init__(self, db_path: Path):
-        self.db_path = db_path
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self._lock = threading.RLock()
         self._conn: Optional[sqlite3.Connection] = None
         self._init_tables()
+
+    # ── Connection lifecycle ─────────────────────────────────────
 
     @property
     def conn(self) -> sqlite3.Connection:
         if self._conn is None:
-            self._conn = sqlite3.connect(
-                str(self.db_path), check_same_thread=False
-            )
+            self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA foreign_keys=ON")
         return self._conn
 
-    def close(self):
+    def close(self) -> None:
         if self._conn is not None:
             self._conn.close()
             self._conn = None
 
-    def _init_tables(self):
+    def __enter__(self) -> "ArchiverDatabase":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    # ── Schema ───────────────────────────────────────────────────
+
+    def _init_tables(self) -> None:
         c = self.conn.cursor()
 
         c.execute("""
@@ -92,7 +115,8 @@ class ArchiverDatabase:
                 image_count INTEGER DEFAULT 0,
                 video_count INTEGER DEFAULT 0,
                 post_type TEXT,
-                post_date TEXT
+                post_date TEXT,
+                is_complete BOOLEAN DEFAULT 1
             )
         """)
 
@@ -115,123 +139,145 @@ class ArchiverDatabase:
         self._migrate(c)
         self.conn.commit()
 
-    def _migrate(self, cursor):
-        cursor.execute("PRAGMA table_info(downloaded_images)")
-        columns = [col[1] for col in cursor.fetchall()]
-        for col, typedef in [
+    def _migrate(self, cursor: sqlite3.Cursor) -> None:
+        """Add any columns that older DBs are missing. Idempotent."""
+        _add_missing_columns(cursor, "downloaded_images", [
             ("content_hash", "TEXT"),
             ("width", "INTEGER"),
             ("height", "INTEGER"),
             ("duplicate_of", "TEXT"),
             ("original_filename", "TEXT"),
-        ]:
-            if col not in columns:
-                logger.info(f"Migrating DB: adding downloaded_images.{col}")
-                cursor.execute(f"ALTER TABLE downloaded_images ADD COLUMN {col} {typedef}")
-
-        cursor.execute("PRAGMA table_info(downloaded_videos)")
-        columns = [col[1] for col in cursor.fetchall()]
-        for col in [
-            "duplicate_of",
-            "original_filename",
-        ]:
-            if col not in columns:
-                logger.info(f"Migrating DB: adding downloaded_videos.{col}")
-                cursor.execute(f"ALTER TABLE downloaded_videos ADD COLUMN {col} TEXT")
-
-        cursor.execute("PRAGMA table_info(processed_posts)")
-        columns = [col[1] for col in cursor.fetchall()]
-        for col in [
-            "post_type",
-            "has_videos BOOLEAN DEFAULT 0",
-            "video_count INTEGER DEFAULT 0",
-            "post_date TEXT",
-        ]:
-            col_name = col.split()[0]
-            if col_name not in columns:
-                logger.info(f"Migrating DB: adding processed_posts.{col_name}")
-                cursor.execute(f"ALTER TABLE processed_posts ADD COLUMN {col}")
-
-        cursor.execute("PRAGMA table_info(failed_downloads)")
-        columns = [col[1] for col in cursor.fetchall()]
-        if "media_type" not in columns:
-            logger.info("Migrating DB: adding failed_downloads.media_type")
-            cursor.execute("ALTER TABLE failed_downloads ADD COLUMN media_type TEXT")
-
-        cursor.execute("PRAGMA table_info(post_text)")
-        columns = [col[1] for col in cursor.fetchall()]
-        if "post_date" not in columns:
-            logger.info("Migrating DB: adding post_text.post_date")
-            cursor.execute("ALTER TABLE post_text ADD COLUMN post_date TEXT")
+        ])
+        _add_missing_columns(cursor, "downloaded_videos", [
+            ("duplicate_of", "TEXT"),
+            ("original_filename", "TEXT"),
+        ])
+        _add_missing_columns(cursor, "processed_posts", [
+            ("post_type", "TEXT"),
+            ("has_videos", "BOOLEAN DEFAULT 0"),
+            ("video_count", "INTEGER DEFAULT 0"),
+            ("post_date", "TEXT"),
+            ("is_complete", "BOOLEAN DEFAULT 1"),
+        ])
+        _add_missing_columns(cursor, "failed_downloads", [
+            ("media_type", "TEXT"),
+        ])
+        _add_missing_columns(cursor, "post_text", [
+            ("post_date", "TEXT"),
+        ])
 
     # ── Query helpers ────────────────────────────────────────────
 
+    @_synchronized
     def is_post_processed(self, post_id: str) -> bool:
         c = self.conn.cursor()
-        c.execute("SELECT 1 FROM processed_posts WHERE post_id = ?", (post_id,))
+        c.execute(
+            "SELECT 1 FROM processed_posts WHERE post_id = ? AND is_complete = 1",
+            (post_id,),
+        )
         return c.fetchone() is not None
 
+    @_synchronized
     def is_image_downloaded(self, image_url: str) -> bool:
         c = self.conn.cursor()
-        c.execute("SELECT 1 FROM downloaded_images WHERE image_url = ? AND success = 1", (image_url,))
+        c.execute(
+            "SELECT 1 FROM downloaded_images WHERE image_url = ? AND success = 1",
+            (image_url,),
+        )
         return c.fetchone() is not None
 
+    @_synchronized
     def is_video_downloaded(self, video_url: str) -> bool:
         c = self.conn.cursor()
-        c.execute("SELECT 1 FROM downloaded_videos WHERE video_url = ? AND success = 1", (video_url,))
+        c.execute(
+            "SELECT 1 FROM downloaded_videos WHERE video_url = ? AND success = 1",
+            (video_url,),
+        )
         return c.fetchone() is not None
 
-    def is_duplicate_by_hash(self, content_hash: str, media_type: str = "image") -> Optional[str]:
+    @_synchronized
+    def is_duplicate_by_hash(
+        self, content_hash: str, media_type: str = "image"
+    ) -> Optional[str]:
         c = self.conn.cursor()
-        if media_type == "video":
-            c.execute("SELECT filename FROM downloaded_videos WHERE content_hash = ? AND success = 1", (content_hash,))
-        else:
-            c.execute("SELECT filename FROM downloaded_images WHERE content_hash = ? AND success = 1", (content_hash,))
+        table = "downloaded_videos" if media_type == "video" else "downloaded_images"
+        c.execute(
+            f"SELECT filename FROM {table} WHERE content_hash = ? AND success = 1",
+            (content_hash,),
+        )
         row = c.fetchone()
         return row[0] if row else None
 
+    @_synchronized
     def record_download(
-        self, post_id: str, media_url: str, filename: str,
-        file_size: int, content_hash: str, media_type: str = "image",
-        width: int = None, height: int = None, duration: int = None,
-        post_url: str = None, duplicate_of: str = None,
-        original_filename: str = None,
-    ):
+        self,
+        post_id: str,
+        media_url: str,
+        filename: str,
+        file_size: int,
+        content_hash: str,
+        media_type: str = "image",
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+        duration: Optional[int] = None,
+        post_url: Optional[str] = None,
+        duplicate_of: Optional[str] = None,
+        original_filename: Optional[str] = None,
+    ) -> None:
         c = self.conn.cursor()
         if media_type == "video":
             c.execute("""
                 INSERT OR REPLACE INTO downloaded_videos
-                (post_id, video_url, content_hash, filename, original_filename, file_size, duration, success, duplicate_of)
+                (post_id, video_url, content_hash, filename, original_filename,
+                 file_size, duration, success, duplicate_of)
                 VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
-            """, (post_id, media_url, content_hash, filename, original_filename, file_size, duration, duplicate_of))
-            c.execute("INSERT OR REPLACE INTO processed_posts (post_id, has_videos) VALUES (?, 1)", (post_id,))
+            """, (post_id, media_url, content_hash, filename, original_filename,
+                  file_size, duration, duplicate_of))
+            c.execute(
+                "INSERT OR REPLACE INTO processed_posts (post_id, has_videos, is_complete) VALUES (?, 1, 0)",
+                (post_id,),
+            )
         else:
             c.execute("""
                 INSERT OR REPLACE INTO downloaded_images
-                (post_id, image_url, content_hash, filename, original_filename, file_size, width, height, success, duplicate_of)
+                (post_id, image_url, content_hash, filename, original_filename,
+                 file_size, width, height, success, duplicate_of)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-            """, (post_id, media_url, content_hash, filename, original_filename, file_size, width, height, duplicate_of))
-            c.execute("INSERT OR REPLACE INTO processed_posts (post_id, has_images) VALUES (?, 1)", (post_id,))
+            """, (post_id, media_url, content_hash, filename, original_filename,
+                  file_size, width, height, duplicate_of))
+            c.execute(
+                "INSERT OR REPLACE INTO processed_posts (post_id, has_images, is_complete) VALUES (?, 1, 0)",
+                (post_id,),
+            )
         self.conn.commit()
 
+    @_synchronized
     def record_post_processed(
-        self, post_id: str, has_images: bool = False,
-        has_videos: bool = False, image_count: int = 0,
-        video_count: int = 0, post_type: str = None,
+        self,
+        post_id: str,
+        has_images: bool = False,
+        has_videos: bool = False,
+        image_count: int = 0,
+        video_count: int = 0,
+        post_type: Optional[str] = None,
         post_date: str = "",
-    ):
+    ) -> None:
         c = self.conn.cursor()
         c.execute("""
             INSERT OR REPLACE INTO processed_posts
-            (post_id, has_images, has_videos, image_count, video_count, post_type, post_date)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            (post_id, has_images, has_videos, image_count, video_count, post_type, post_date, is_complete)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1)
         """, (post_id, has_images, has_videos, image_count, video_count, post_type, post_date))
         self.conn.commit()
 
+    @_synchronized
     def record_failed_download(
-        self, post_id: str, media_url: str,
-        error_message: str, media_type: str = "image",
-    ):
+        self,
+        post_id: str,
+        media_url: str,
+        error_message: str,
+        media_type: str = "image",
+    ) -> None:
         c = self.conn.cursor()
         c.execute("""
             INSERT INTO failed_downloads (post_id, media_url, media_type, error_message)
@@ -239,11 +285,17 @@ class ArchiverDatabase:
         """, (post_id, media_url, media_type, error_message))
         self.conn.commit()
 
+    @_synchronized
     def save_post_text(
-        self, post_id: str, title: str, body: str,
-        caption: str, tags: str, post_url: str,
+        self,
+        post_id: str,
+        title: str,
+        body: str,
+        caption: str,
+        tags: str,
+        post_url: str,
         post_date: str = "",
-    ):
+    ) -> None:
         c = self.conn.cursor()
         c.execute("""
             INSERT OR REPLACE INTO post_text
@@ -252,10 +304,11 @@ class ArchiverDatabase:
         """, (post_id, title, body, caption, tags, post_url, post_date))
         self.conn.commit()
 
+    @_synchronized
     def get_status(self) -> dict:
         c = self.conn.cursor()
 
-        def count(sql, *args):
+        def count(sql: str, *args) -> int:
             c.execute(sql, args)
             return c.fetchone()[0]
 
@@ -264,13 +317,28 @@ class ArchiverDatabase:
             "total_videos": count("SELECT COUNT(*) FROM downloaded_videos WHERE success = 1"),
             "img_posts": count("SELECT COUNT(DISTINCT post_id) FROM downloaded_images WHERE success = 1"),
             "vid_posts": count("SELECT COUNT(DISTINCT post_id) FROM downloaded_videos WHERE success = 1"),
-            "total_processed": count("SELECT COUNT(*) FROM processed_posts"),
+            "total_processed": count("SELECT COUNT(*) FROM processed_posts WHERE is_complete = 1"),
             "img_bytes": count("SELECT COALESCE(SUM(file_size), 0) FROM downloaded_images WHERE success = 1"),
             "vid_bytes": count("SELECT COALESCE(SUM(file_size), 0) FROM downloaded_videos WHERE success = 1"),
             "failed_count": count("SELECT COUNT(*) FROM failed_downloads"),
         }
 
-    def clear_processed_posts(self):
+    @_synchronized
+    def clear_processed_posts(self) -> None:
         c = self.conn.cursor()
         c.execute("DELETE FROM processed_posts")
         self.conn.commit()
+
+
+def _add_missing_columns(
+    cursor: sqlite3.Cursor,
+    table: str,
+    columns: list[tuple[str, str]],
+) -> None:
+    """Add any of `columns` that `table` is missing. Idempotent."""
+    cursor.execute(f"PRAGMA table_info({table})")
+    existing = {row[1] for row in cursor.fetchall()}
+    for name, typedef in columns:
+        if name not in existing:
+            logger.info("Migrating DB: adding %s.%s", table, name)
+            cursor.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typedef}")

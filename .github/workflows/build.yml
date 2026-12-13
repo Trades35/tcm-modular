@@ -1,9 +1,12 @@
-name: Build TCM Modular
+name: Build TCM V3
 
 on:
   push:
-    branches: [beta, alpha, main]
+    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-linux:
@@ -15,51 +18,22 @@ jobs:
           python-version: "3.12"
       - name: Install system dependencies
         run: |
-          sudo apt update
-          sudo apt install -y libxcb-cursor0
+          sudo apt-get update
+          sudo apt-get install -y libxcb-cursor0
       - name: Install Python dependencies
         run: |
-          pip install -r requirements.txt
-          pip install pyinstaller
-      - name: Build
-        run: |
-          pyinstaller \
-            --onefile \
-            --windowed \
-            --name TCM-Modular \
-            --add-data "modules:modules" \
-            --add-data "core:core" \
-            --hidden-import core \
-            --hidden-import core.app \
-            --hidden-import core.config \
-            --hidden-import core.database \
-            --hidden-import core.events \
-            --hidden-import core.theme \
-            --hidden-import modules \
-            --hidden-import modules.settings \
-            --hidden-import modules.settings.service \
-            --hidden-import modules.settings.ui \
-            --hidden-import modules.archiver \
-            --hidden-import modules.archiver.service \
-            --hidden-import modules.archiver.worker \
-            --hidden-import modules.archiver.ui \
-            --hidden-import modules.publisher \
-            --hidden-import modules.publisher.service \
-            --hidden-import modules.publisher.worker \
-            --hidden-import modules.publisher.ui \
-            --hidden-import pytumblr \
-            --hidden-import google.genai \
-            --hidden-import PIL \
-            --hidden-import PIL.Image \
-            --hidden-import requests \
-            --hidden-import pytz \
-            --hidden-import icrawler \
-            main.py
-      - name: Upload artifact
-        uses: actions/upload-artifact@v6
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Build application
+        run: >-
+          pyinstaller --noconfirm --clean --onefile --windowed --name TCM
+          --add-data "core:core" --add-data "modules:modules"
+          --collect-submodules core --collect-submodules modules main.py
+      - uses: actions/upload-artifact@v6
         with:
-          name: TCM-Modular-Linux
-          path: dist/TCM-Modular
+          name: TCM-V3-Linux
+          path: dist/TCM
+          if-no-files-found: error
 
   build-windows:
     runs-on: windows-latest
@@ -68,46 +42,17 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Install dependencies
+      - name: Install Python dependencies
         run: |
-          pip install -r requirements.txt
-          pip install pyinstaller
-      - name: Build
-        run: |
-          pyinstaller `
-            --onefile `
-            --windowed `
-            --name TCM-Modular `
-            --add-data "modules;modules" `
-            --add-data "core;core" `
-            --hidden-import core `
-            --hidden-import core.app `
-            --hidden-import core.config `
-            --hidden-import core.database `
-            --hidden-import core.events `
-            --hidden-import core.theme `
-            --hidden-import modules `
-            --hidden-import modules.settings `
-            --hidden-import modules.settings.service `
-            --hidden-import modules.settings.ui `
-            --hidden-import modules.archiver `
-            --hidden-import modules.archiver.service `
-            --hidden-import modules.archiver.worker `
-            --hidden-import modules.archiver.ui `
-            --hidden-import modules.publisher `
-            --hidden-import modules.publisher.service `
-            --hidden-import modules.publisher.worker `
-            --hidden-import modules.publisher.ui `
-            --hidden-import pytumblr `
-            --hidden-import google.genai `
-            --hidden-import PIL `
-            --hidden-import PIL.Image `
-            --hidden-import requests `
-            --hidden-import pytz `
-            --hidden-import icrawler `
-            main.py
-      - name: Upload artifact
-        uses: actions/upload-artifact@v6
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Build application
+        run: >-
+          pyinstaller --noconfirm --clean --onefile --windowed --name TCM
+          --add-data "core;core" --add-data "modules;modules"
+          --collect-submodules core --collect-submodules modules main.py
+      - uses: actions/upload-artifact@v6
         with:
-          name: TCM-Modular-Windows
-          path: dist/TCM-Modular.exe
+          name: TCM-V3-Windows
+          path: dist/TCM.exe
+          if-no-files-found: error

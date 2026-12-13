@@ -1,12 +1,25 @@
 """
-Main application window for TCM Modular.
-Provides the tab container that modules register with.
+Main application window.
+
+Discovers and loads modules from `modules/`. Each module exposes a
+`manifest` dict at package level. The manifest may provide either a
+`widget_class` (a QWidget subclass) or a `widget_class_factory` (a
+callable that returns a QWidget instance). The factory form is
+preferred — it lets the module import its UI lazily, so that importing
+the module package for tests doesn't force PySide6 to load.
+
+The loader imports each `modules.<name>`, reads `manifest`, and adds a
+tab. Modules with no manifest or a failing import are logged and
+skipped — one broken module never takes down the app.
 """
 
 import importlib
 import logging
 import os
+import platform
+import subprocess
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtWidgets import (
     QMainWindow,
@@ -16,39 +29,73 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.events import emit
+from core.paths import app_log_dir
+from core.runtime import dev_mode_enabled
 from core.theme import DARK_THEME_QSS
 
 logger = logging.getLogger(__name__)
 
-# Registry of installed modules (loaded dynamically)
-_MODULES = {}
+
+def _modules_root() -> Path:
+    return Path(__file__).resolve().parent.parent / "modules"
 
 
-def register_module(name: str, widget_class, tab_label: str = None, position: int = None):
-    """
-    Register a module to be loaded into the tab widget.
-    Called by each module's init() function.
-    """
-    _MODULES[name] = {
-        "widget_class": widget_class,
-        "tab_label": tab_label or name.title(),
-        "position": position if position is not None else len(_MODULES),
-    }
+def _discover_manifests() -> list[dict[str, Any]]:
+    """Import every module package and collect manifests."""
+    root = _modules_root()
+    if not root.exists():
+        logger.warning("No modules directory at %s", root)
+        return []
+
+    manifests: list[dict[str, Any]] = []
+    for entry in sorted(root.iterdir()):
+        if not entry.is_dir():
+            continue
+        if entry.name.startswith("_") or entry.name.startswith("."):
+            continue
+
+        try:
+            mod = importlib.import_module(f"modules.{entry.name}")
+        except Exception:
+            logger.exception("Failed to import module %r", entry.name)
+            continue
+
+        manifest = getattr(mod, "manifest", None)
+        if not isinstance(manifest, dict):
+            logger.warning("Module %r has no manifest — skipping", entry.name)
+            continue
+        if manifest.get("dev_only") and not dev_mode_enabled():
+            continue
+        if "widget_class" not in manifest and "widget_class_factory" not in manifest:
+            logger.warning(
+                "Module %r manifest missing widget_class / widget_class_factory",
+                entry.name,
+            )
+            continue
+
+        manifest.setdefault("name", entry.name)
+        manifest.setdefault("position", 99)
+        manifest.setdefault("tab_label", entry.name.title())
+        manifests.append(manifest)
+
+    manifests.sort(key=lambda m: m["position"])
+    return manifests
 
 
 class TCMApp(QMainWindow):
-    """Main window for Tumblr Content Manager — Modular Edition."""
+    """Top-level window."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Tumblr Content Manager — Modular Edition")
+        self.setWindowTitle("Tumblr Content Manager")
         self.setMinimumSize(1100, 800)
         self.setStyleSheet(DARK_THEME_QSS)
 
         self._setup_ui()
         self._load_modules()
 
-    def _setup_ui(self):
+    def _setup_ui(self) -> None:
         central = QWidget()
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
@@ -59,40 +106,52 @@ class TCMApp(QMainWindow):
 
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
-        self.status_bar.showMessage("Ready — v0.0.0.1-beta")
+        self.status_bar.showMessage("DEV MODE ACTIVE — use the sandbox for experiments" if dev_mode_enabled() else "Ready")
 
-    def _load_modules(self):
-        """
-        Dynamically discover and load modules from the modules/ directory.
-        Each module must have an init() function that registers itself.
-        """
-        modules_dir = Path(__file__).parent.parent / "modules"
-        if not modules_dir.exists():
-            logger.warning("No modules directory found")
-            return
+        # Menu bar
+        menu = self.menuBar()
+        tools_menu = menu.addMenu("Tools")
+        open_log = tools_menu.addAction("📂 Open Log Folder")
+        open_log.triggered.connect(self._open_log_folder)
 
-        for item in sorted(modules_dir.iterdir()):
-            if item.is_dir() and not item.name.startswith("_") and not item.name.startswith("."):
-                module_name = item.name
-                try:
-                    module = importlib.import_module(f"modules.{module_name}.__init__")
-                    if hasattr(module, "init"):
-                        module.init()
-                        logger.info(f"Loaded module: {module_name}")
-                except Exception as e:
-                    logger.warning(f"Failed to load module '{module_name}': {e}")
-                    import traceback
-                    traceback.print_exc()
+    def _open_log_folder(self) -> None:
+        """Open the app log directory in the OS file manager."""
+        path = str(app_log_dir())
+        system = platform.system()
+        try:
+            if system == "Darwin":
+                subprocess.Popen(["open", path])
+            elif system == "Windows":
+                os.startfile(path)  # noqa: S606
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except OSError:
+            logger.exception("Could not open log folder %s", path)
 
-        # Sort modules by position and add to tabs
-        sorted_modules = sorted(_MODULES.items(), key=lambda x: x[1]["position"])
-        for name, info in sorted_modules:
-            widget = info["widget_class"]()
-            self.tabs.addTab(widget, info["tab_label"])
-            logger.info(f"Added tab: {info['tab_label']}")
+    def _load_modules(self) -> None:
+        manifests = _discover_manifests()
+        for manifest in manifests:
+            try:
+                factory = manifest.get("widget_class_factory")
+                widget_class = manifest.get("widget_class")
+                if factory is not None:
+                    widget = factory()
+                elif widget_class is not None:
+                    widget = widget_class()
+                else:
+                    logger.warning(
+                        "Module %r has neither widget_class nor widget_class_factory",
+                        manifest["name"],
+                    )
+                    continue
+            except Exception:
+                logger.exception(
+                    "Failed to construct widget for module %r", manifest["name"]
+                )
+                continue
+            self.tabs.addTab(widget, manifest["tab_label"])
+            logger.info("Loaded module: %s", manifest["name"])
 
-    def closeEvent(self, event):
-        """Clean up modules on exit."""
-        from core.events import emit
+    def closeEvent(self, event) -> None:  # noqa: N802 (Qt API)
         emit("app.shutdown")
         event.accept()

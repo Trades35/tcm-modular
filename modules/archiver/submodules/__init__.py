@@ -1,1 +1,1 @@
-# Sub-modules package for Archiver
+"""Archiver sub-modules package."""

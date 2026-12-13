@@ -1,44 +1,47 @@
 """
-Event bus for the modular architecture.
-Modules communicate through events without knowing about each other.
+Event bus for cross-module communication.
+
+Modules emit and subscribe to named events. Subscribers never raise
+into emitters — a broken subscriber is logged and skipped, never
+allowed to break the publisher.
+
+Event naming convention: "<module>.<thing_happened>", e.g.
+    "archiver.download_complete"
 """
 
-from typing import Any, Callable, Dict, List
+import logging
+from typing import Any, Callable
 
-_subscribers: Dict[str, List[Callable]] = {}
+logger = logging.getLogger(__name__)
 
-
-def subscribe(event_name: str, callback: Callable):
-    """Subscribe to an event. The callback receives the event data as its argument."""
-    if event_name not in _subscribers:
-        _subscribers[event_name] = []
-    _subscribers[event_name].append(callback)
+_subscribers: dict[str, list[Callable[[Any], None]]] = {}
 
 
-def unsubscribe(event_name: str, callback: Callable):
-    """Unsubscribe from an event."""
-    if event_name in _subscribers:
-        try:
-            _subscribers[event_name].remove(callback)
-        except ValueError:
-            pass
+def subscribe(event_name: str, callback: Callable[[Any], None]) -> None:
+    """Register a callback for an event."""
+    _subscribers.setdefault(event_name, []).append(callback)
 
 
-def emit(event_name: str, data: Any = None):
-    """
-    Emit an event to all subscribers.
-    
-    Usage:
-        from core.events import emit
-        emit("archiver.download_complete", {"images": 5, "blog": "luxdollhouse"})
-    """
-    for callback in _subscribers.get(event_name, []):
+def unsubscribe(event_name: str, callback: Callable[[Any], None]) -> None:
+    """Remove a callback for an event."""
+    subs = _subscribers.get(event_name)
+    if not subs:
+        return
+    try:
+        subs.remove(callback)
+    except ValueError:
+        pass
+
+
+def emit(event_name: str, data: Any = None) -> None:
+    """Fire an event. Exceptions in subscribers are logged and swallowed."""
+    for callback in list(_subscribers.get(event_name, [])):
         try:
             callback(data)
         except Exception:
-            pass  # Don't let one bad subscriber break others
+            logger.exception("Event subscriber failed for %r", event_name)
 
 
-def clear_all():
-    """Remove all subscribers. Useful for testing."""
+def clear_all() -> None:
+    """Remove all subscribers. For testing."""
     _subscribers.clear()

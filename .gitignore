@@ -1,57 +1,23 @@
-# Virtual environment
-venv/
-env/
-.venv/
-
-# Python cache
+# Python
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
-
-# OS files
-.DS_Store
-Thumbs.db
-
-# Build directories
-dist/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 build/
+dist/
 *.spec
 
-# TCM folders
-tumblr_smart/
-downloads/
-queue/
-uploaded/
-temp_google/
-
-# Databases
+# App runtime state (never commit)
 *.db
-
-# Config (contains API keys)
+*.db-wal
+*.db-shm
 config.json
-
-# Logs
 *.log
 
-# IDE settings
-.vscode/
-.idea/
-*.swp
-
-# Backups
-*.bak
-*.tmp
-
-# Keys
-*.pem
-*.key
-
-# Environment
-*.env
-
-# Mac resource forks
-._*
-
-# Sensitive files
-RUN_ME.txt
+# OS junk
+.DS_Store
+Thumbs.db
