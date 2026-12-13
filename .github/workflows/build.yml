@@ -27,7 +27,7 @@ jobs:
       - name: Build application
         run: >-
           pyinstaller --noconfirm --clean --onefile --windowed --name TCM
-          --collect-submodules core --collect-submodules modules
+          --hidden-import modules --collect-submodules core --collect-submodules modules
           --hidden-import json --hidden-import pkgutil
           --hidden-import sqlite3 --hidden-import mimetypes main.py
       - uses: actions/upload-artifact@v6
@@ -50,7 +50,7 @@ jobs:
       - name: Build application
         run: >-
           pyinstaller --noconfirm --clean --onefile --windowed --name TCM
-          --collect-submodules core --collect-submodules modules
+          --hidden-import modules --collect-submodules core --collect-submodules modules
           --hidden-import json --hidden-import pkgutil
           --hidden-import sqlite3 --hidden-import mimetypes main.py
       - uses: actions/upload-artifact@v6
