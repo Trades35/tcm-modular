@@ -18,6 +18,7 @@ import logging
 import os
 import platform
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,11 @@ from core.theme import DARK_THEME_QSS
 
 logger = logging.getLogger(__name__)
 
+# PyInstaller packages feature modules inside its Python archive, which is not
+# a normal directory that can be enumerated with Path.iterdir(). Keep the
+# built-in module names explicit so frozen builds can discover their tabs.
+_BUILTIN_MODULES = ("archiver", "automator", "devtools", "publisher", "settings")
+
 
 def _modules_root() -> Path:
     return Path(__file__).resolve().parent.parent / "modules"
@@ -43,40 +49,43 @@ def _modules_root() -> Path:
 
 def _discover_manifests() -> list[dict[str, Any]]:
     """Import every module package and collect manifests."""
-    root = _modules_root()
-    if not root.exists():
-        logger.warning("No modules directory at %s", root)
-        return []
-
     manifests: list[dict[str, Any]] = []
-    for entry in sorted(root.iterdir()):
-        if not entry.is_dir():
-            continue
-        if entry.name.startswith("_") or entry.name.startswith("."):
-            continue
+    if getattr(sys, "frozen", False):
+        module_names = _BUILTIN_MODULES
+    else:
+        root = _modules_root()
+        if not root.exists():
+            logger.warning("No modules directory at %s", root)
+            return []
+        module_names = tuple(
+            entry.name
+            for entry in sorted(root.iterdir())
+            if entry.is_dir() and not entry.name.startswith(("_", "."))
+        )
 
+    for module_name in module_names:
         try:
-            mod = importlib.import_module(f"modules.{entry.name}")
+            mod = importlib.import_module(f"modules.{module_name}")
         except Exception:
-            logger.exception("Failed to import module %r", entry.name)
+            logger.exception("Failed to import module %r", module_name)
             continue
 
         manifest = getattr(mod, "manifest", None)
         if not isinstance(manifest, dict):
-            logger.warning("Module %r has no manifest — skipping", entry.name)
+            logger.warning("Module %r has no manifest — skipping", module_name)
             continue
         if manifest.get("dev_only") and not dev_mode_enabled():
             continue
         if "widget_class" not in manifest and "widget_class_factory" not in manifest:
             logger.warning(
                 "Module %r manifest missing widget_class / widget_class_factory",
-                entry.name,
+                module_name,
             )
             continue
 
-        manifest.setdefault("name", entry.name)
+        manifest.setdefault("name", module_name)
         manifest.setdefault("position", 99)
-        manifest.setdefault("tab_label", entry.name.title())
+        manifest.setdefault("tab_label", module_name.title())
         manifests.append(manifest)
 
     manifests.sort(key=lambda m: m["position"])
