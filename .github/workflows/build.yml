@@ -27,9 +27,43 @@ jobs:
       - name: Build application
         run: >-
           pyinstaller --noconfirm --clean --onefile --windowed --name TCM
-          --hidden-import modules --collect-submodules core --collect-submodules modules
-          --hidden-import json --hidden-import pkgutil
-          --hidden-import sqlite3 --hidden-import mimetypes main.py
+          --hidden-import core --hidden-import core.app --hidden-import core.config
+          --hidden-import core.events --hidden-import core.logging --hidden-import core.paths
+          --hidden-import core.runtime --hidden-import core.theme
+          --hidden-import modules --hidden-import modules.archiver
+          --hidden-import modules.archiver.database --hidden-import modules.archiver.metadata
+          --hidden-import modules.archiver.service --hidden-import modules.archiver.ui
+          --hidden-import modules.archiver.worker
+          --hidden-import modules.archiver.submodules
+          --hidden-import modules.archiver.submodules.gallery
+          --hidden-import modules.archiver.submodules.gallery.ui
+          --hidden-import modules.archiver.submodules.log
+          --hidden-import modules.archiver.submodules.log.ui
+          --hidden-import modules.archiver.submodules.reblog_web
+          --hidden-import modules.archiver.submodules.reblog_web.database
+          --hidden-import modules.archiver.submodules.reblog_web.ui
+          --hidden-import modules.archiver.submodules.stats
+          --hidden-import modules.archiver.submodules.stats.ui
+          --hidden-import modules.archiver.submodules.text
+          --hidden-import modules.archiver.submodules.text.ui
+          --hidden-import modules.archiver.submodules.videos
+          --hidden-import modules.archiver.submodules.videos.ui
+          --hidden-import modules.automator --hidden-import modules.automator.database
+          --hidden-import modules.automator.service --hidden-import modules.automator.ui
+          --hidden-import modules.automator.worker
+          --hidden-import modules.devtools --hidden-import modules.devtools.ui
+          --hidden-import modules.publisher --hidden-import modules.publisher.blocks
+          --hidden-import modules.publisher.composer --hidden-import modules.publisher.database
+          --hidden-import modules.publisher.npf --hidden-import modules.publisher.npf.builder
+          --hidden-import modules.publisher.npf.types --hidden-import modules.publisher.service
+          --hidden-import modules.publisher.ui --hidden-import modules.publisher.worker
+          --hidden-import modules.settings --hidden-import modules.settings.service
+          --hidden-import modules.settings.ui --hidden-import modules.settings.worker
+          --hidden-import json --hidden-import pkgutil --hidden-import sqlite3
+          --hidden-import mimetypes --hidden-import pytumblr
+          --hidden-import requests --hidden-import requests_oauthlib
+          --hidden-import google.genai --hidden-import PIL --hidden-import PIL.Image
+          --hidden-import platformdirs main.py
       - uses: actions/upload-artifact@v6
         with:
           name: TCM-V3-Linux
@@ -50,9 +84,43 @@ jobs:
       - name: Build application
         run: >-
           pyinstaller --noconfirm --clean --onefile --windowed --name TCM
-          --hidden-import modules --collect-submodules core --collect-submodules modules
-          --hidden-import json --hidden-import pkgutil
-          --hidden-import sqlite3 --hidden-import mimetypes main.py
+          --hidden-import core --hidden-import core.app --hidden-import core.config
+          --hidden-import core.events --hidden-import core.logging --hidden-import core.paths
+          --hidden-import core.runtime --hidden-import core.theme
+          --hidden-import modules --hidden-import modules.archiver
+          --hidden-import modules.archiver.database --hidden-import modules.archiver.metadata
+          --hidden-import modules.archiver.service --hidden-import modules.archiver.ui
+          --hidden-import modules.archiver.worker
+          --hidden-import modules.archiver.submodules
+          --hidden-import modules.archiver.submodules.gallery
+          --hidden-import modules.archiver.submodules.gallery.ui
+          --hidden-import modules.archiver.submodules.log
+          --hidden-import modules.archiver.submodules.log.ui
+          --hidden-import modules.archiver.submodules.reblog_web
+          --hidden-import modules.archiver.submodules.reblog_web.database
+          --hidden-import modules.archiver.submodules.reblog_web.ui
+          --hidden-import modules.archiver.submodules.stats
+          --hidden-import modules.archiver.submodules.stats.ui
+          --hidden-import modules.archiver.submodules.text
+          --hidden-import modules.archiver.submodules.text.ui
+          --hidden-import modules.archiver.submodules.videos
+          --hidden-import modules.archiver.submodules.videos.ui
+          --hidden-import modules.automator --hidden-import modules.automator.database
+          --hidden-import modules.automator.service --hidden-import modules.automator.ui
+          --hidden-import modules.automator.worker
+          --hidden-import modules.devtools --hidden-import modules.devtools.ui
+          --hidden-import modules.publisher --hidden-import modules.publisher.blocks
+          --hidden-import modules.publisher.composer --hidden-import modules.publisher.database
+          --hidden-import modules.publisher.npf --hidden-import modules.publisher.npf.builder
+          --hidden-import modules.publisher.npf.types --hidden-import modules.publisher.service
+          --hidden-import modules.publisher.ui --hidden-import modules.publisher.worker
+          --hidden-import modules.settings --hidden-import modules.settings.service
+          --hidden-import modules.settings.ui --hidden-import modules.settings.worker
+          --hidden-import json --hidden-import pkgutil --hidden-import sqlite3
+          --hidden-import mimetypes --hidden-import pytumblr
+          --hidden-import requests --hidden-import requests_oauthlib
+          --hidden-import google.genai --hidden-import PIL --hidden-import PIL.Image
+          --hidden-import platformdirs main.py
       - uses: actions/upload-artifact@v6
         with:
           name: TCM-V3-Windows
