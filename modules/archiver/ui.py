@@ -13,6 +13,7 @@ bad sub-module never takes down the container.
 import importlib
 import logging
 import pkgutil
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
@@ -44,6 +45,8 @@ from modules.archiver.database import ArchiverDatabase
 from modules.archiver.worker import ArchiverWorker, RebuildWorker, SinglePostWorker
 
 logger = logging.getLogger(__name__)
+
+_BUILTIN_SUBMODULES = ("gallery", "log", "reblog_web", "stats", "text", "videos")
 
 
 class ArchiverWidget(QWidget):
@@ -304,20 +307,30 @@ class ArchiverWidget(QWidget):
             self.tab_widget.addTab(w, lbl)
 
     def _load_sub_modules(self) -> None:
-        sub_path = Path(__file__).parent / "submodules"
-        if not sub_path.exists():
-            return
+        if getattr(sys, "frozen", False):
+            submodule_names = _BUILTIN_SUBMODULES
+        else:
+            sub_path = Path(__file__).parent / "submodules"
+            if not sub_path.exists():
+                return
+            submodule_names = tuple(
+                info.name for info in pkgutil.iter_modules([str(sub_path)])
+            )
 
-        for info in pkgutil.iter_modules([str(sub_path)]):
+        for submodule_name in submodule_names:
             try:
-                mod = importlib.import_module(f"modules.archiver.submodules.{info.name}")
+                mod = importlib.import_module(
+                    f"modules.archiver.submodules.{submodule_name}"
+                )
             except Exception:
-                logger.exception("Failed to import submodule %r", info.name)
+                logger.exception("Failed to import submodule %r", submodule_name)
                 continue
 
             register = getattr(mod, "register", None)
             if not callable(register):
-                logger.warning("Submodule %r has no register() — skipping", info.name)
+                logger.warning(
+                    "Submodule %r has no register() — skipping", submodule_name
+                )
                 continue
 
             try:
@@ -325,7 +338,7 @@ class ArchiverWidget(QWidget):
                 if widget is not None and hasattr(widget, "set_archiver"):
                     widget.set_archiver(self)
             except Exception:
-                logger.exception("Submodule %r register() failed", info.name)
+                logger.exception("Submodule %r register() failed", submodule_name)
 
     # ═══════════════════════════════════════════════════════════════
     # PUBLIC API FOR SUB-MODULES
